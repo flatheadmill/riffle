@@ -28,6 +28,10 @@ name = "s2json"
 path = "src/s2json.rs"
 
 [[bin]]
+name = "distance-bench"
+path = "src/distance_bench/main.rs"
+
+[[bin]]
 name = "distance"
 path = "src/distance.rs"
 

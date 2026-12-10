@@ -4,14 +4,19 @@
 //
 // Normalizes polygon winding order to RFC 7946: outer rings CCW, holes CW.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 use clap::Parser;
 use riffle::{create_opaque_index, open_opaque_index};
 use tantivy::indexer::NoMergePolicy;
-use tantivy::schema::{JsonObjectOptions, OwnedValue, Schema, STORED, STRING, TEXT};
+use tantivy::schema::{JsonObjectOptions, OwnedValue, Schema, FAST, INDEXED, STORED, STRING, TEXT};
 use tantivy::{IndexWriter, TantivyDocument};
+
+#[path = "distance_bench/support.rs"]
+#[allow(dead_code)]
+mod bench_support;
 
 #[derive(Parser)]
 #[command(about = "Ingest newline-delimited GeoJSON into a tantivy spatial index")]
@@ -35,6 +40,14 @@ struct Args {
     /// Writer memory budget in gigabytes.
     #[arg(long, default_value_t = 1)]
     memory_gb: usize,
+
+    /// Store physical source lines and require a new index directory.
+    #[arg(long)]
+    source_ordinal: bool,
+
+    /// Writer threads. Source-ordinal ingest defaults to one.
+    #[arg(long)]
+    threads: Option<usize>,
 
     /// Use planar (2D) indexing instead of unit sphere.
     #[arg(long)]
@@ -121,8 +134,23 @@ fn normalize_geometry(geometry: &mut serde_json::Value) -> usize {
     }
 }
 
-fn main() -> tantivy::Result<()> {
+fn main() -> bench_support::Result<()> {
     let args = Args::parse();
+    if args.batch_size == 0
+        || args.memory_gb == 0
+        || args.threads == Some(0)
+        || args.limit == Some(0)
+    {
+        return Err("batch size, memory, threads and limit must be positive".into());
+    }
+    let source_hash = if args.source_ordinal {
+        if Path::new(&args.dir).exists() {
+            return Err("source-ordinal ingest requires a new destination".into());
+        }
+        Some(bench_support::file_sha256(Path::new(&args.input))?)
+    } else {
+        None
+    };
 
     let mut schema_builder = Schema::builder();
     let name_field = schema_builder.add_text_field("name", STRING | STORED);
@@ -138,9 +166,16 @@ fn main() -> tantivy::Result<()> {
             "index": index_name,
         }),
     );
+    let source_line_field = args
+        .source_ordinal
+        .then(|| schema_builder.add_u64_field("source_line", FAST | INDEXED | STORED));
     let schema = schema_builder.build();
 
-    std::fs::create_dir_all(&args.dir).expect("could not create index directory");
+    if args.source_ordinal {
+        fs::create_dir(&args.dir)?;
+    } else {
+        fs::create_dir_all(&args.dir)?;
+    }
 
     let index = if open_opaque_index(&args.dir).is_ok() {
         open_opaque_index(&args.dir)?
@@ -148,8 +183,19 @@ fn main() -> tantivy::Result<()> {
         create_opaque_index(&args.dir, schema.clone())?
     };
 
-    let memory_bytes = args.memory_gb * 1_073_741_824;
-    let mut writer: IndexWriter = index.writer(memory_bytes)?;
+    if index.schema() != schema {
+        return Err("existing index schema differs from the ingest schema".into());
+    }
+
+    let memory_bytes = args
+        .memory_gb
+        .checked_mul(1_073_741_824)
+        .ok_or("memory budget overflow")?;
+    let threads = args.threads.or(args.source_ordinal.then_some(1));
+    let mut writer: IndexWriter = match threads {
+        Some(threads) => index.writer_with_num_threads(threads, memory_bytes)?,
+        None => index.writer(memory_bytes)?,
+    };
     writer.set_merge_policy(Box::new(NoMergePolicy));
 
     let file = File::open(&args.input).expect("could not open input file");
@@ -161,14 +207,31 @@ fn main() -> tantivy::Result<()> {
     let mut rings_reversed = 0usize;
     let mut docs_with_reversed = 0usize;
 
-    for line in reader.lines() {
+    let mut lines_read = 0;
+    let mut skipped_lines = Vec::new();
+    let mut record_skip = |source_line, reason: &str| {
+        if args.source_ordinal {
+            skipped_lines.push(bench_support::SkippedLine {
+                source_line,
+                reason: reason.into(),
+            });
+        }
+    };
+    for (line_number, line) in reader.lines().enumerate() {
+        let source_line = line_number as u64 + 1;
+        lines_read = source_line;
         let line = line.expect("could not read line");
         if line.trim().is_empty() {
+            if args.source_ordinal {
+                skipped += 1;
+            }
+            record_skip(source_line, "blank");
             continue;
         }
         let mut feature: serde_json::Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => {
+                record_skip(source_line, "invalid_json");
                 skipped += 1;
                 continue;
             }
@@ -176,6 +239,7 @@ fn main() -> tantivy::Result<()> {
         let obj = match feature.as_object_mut() {
             Some(o) => o,
             None => {
+                record_skip(source_line, "not_object");
                 skipped += 1;
                 continue;
             }
@@ -193,6 +257,7 @@ fn main() -> tantivy::Result<()> {
         let geometry = match obj.get_mut("geometry") {
             Some(g) => g,
             None => {
+                record_skip(source_line, "missing_geometry");
                 skipped += 1;
                 continue;
             }
@@ -212,6 +277,7 @@ fn main() -> tantivy::Result<()> {
         let geometry_bytes = match serde_json::to_vec(geometry) {
             Ok(bytes) => bytes,
             Err(_) => {
+                record_skip(source_line, "serialization");
                 skipped += 1;
                 continue;
             }
@@ -223,6 +289,9 @@ fn main() -> tantivy::Result<()> {
         doc.add_text(geom_type_field, geom_type);
         doc.add_bytes(stored_geometry_field, &geometry_bytes);
         doc.add_custom(geometry_field, &geometry_bytes);
+        if let Some(field) = source_line_field {
+            doc.add_u64(field, source_line);
+        }
         writer.add_document(doc)?;
         count += 1;
 
@@ -258,5 +327,33 @@ fn main() -> tantivy::Result<()> {
         rings_reversed, docs_with_reversed,
     );
 
+    if let Some(source_hash) = source_hash {
+        if bench_support::file_sha256(Path::new(&args.input))? != source_hash {
+            return Err(
+                "source changed during ingest; no completed source record was written".into(),
+            );
+        }
+        let record = bench_support::IngestRecord {
+            version: 1,
+            source_path: fs::canonicalize(&args.input)?.display().to_string(),
+            source_sha256: source_hash,
+            source_bytes: fs::metadata(&args.input)?.len(),
+            lines_read,
+            accepted: count as u64,
+            skipped: skipped_lines,
+            limit: args.limit,
+            batch_size: args.batch_size,
+            memory_bytes,
+            writer_threads: threads.unwrap(),
+            rings_reversed,
+            documents_reversed: docs_with_reversed,
+            surface: index_name.into(),
+            segments_at_ingest: bench_support::segments(&searcher),
+        };
+        bench_support::write_json(
+            &Path::new(&args.dir).join(bench_support::INGEST_RECORD),
+            &record,
+        )?;
+    }
     Ok(())
 }
