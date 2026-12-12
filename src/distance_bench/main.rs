@@ -14,19 +14,25 @@ use tantivy::query::BitSetDocSet;
 use tantivy::schema::{FieldType, Value as DocumentValue};
 use tantivy::{DocAddress, DocSet, Searcher, TantivyDocument, TERMINATED};
 use tantivy_spatial::cell_index_reader::CellIndexReader;
-use tantivy_spatial::distance::{Distance, DistancePhaseStats, DistanceStats};
+use tantivy_spatial::distance::{Distance, DistancePhaseStats, DistanceStats, DistanceWalk};
 use tantivy_spatial::edge_reader::EdgeReader;
 use tantivy_spatial::edge_resolver::EdgeResolver;
 use tantivy_spatial::geometry_set::GeometrySet;
 use tantivy_spatial::region_coverer::CovererOptions;
+use tantivy_spatial::s1chord_angle::S1ChordAngle;
 use tantivy_spatial::sphere::Sphere;
 
+mod direct;
+mod listing;
+mod origins;
+mod presence;
+mod references;
 #[allow(dead_code)]
 mod support;
 use support::{create_file, file_sha256, sha256, write_json, IngestRecord, Result};
 
 #[derive(Parser)]
-#[command(about = "Measure the existing Sphere distance query on an identified corpus")]
+#[command(about = "Compare Sphere distance walks on an identified corpus")]
 struct Args {
     #[command(subcommand)]
     command: Command,
@@ -34,6 +40,56 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check edge presence and listed edge-index validity over fresh and merged indexes.
+    EdgePresence {
+        #[arg(long)]
+        fresh: PathBuf,
+        #[arg(long)]
+        merged: PathBuf,
+        #[arg(long)]
+        references: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Count merged-directory references per member and compare field-section sizes.
+    References {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        fresh: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Compare selected whole cells under a retained no-deletion merge ancestry.
+    Origins {
+        #[arg(long)]
+        fresh: PathBuf,
+        #[arg(long)]
+        merged: PathBuf,
+        #[arg(long)]
+        ordinals: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Export all occurrences of selected complete members for independent listing checks.
+    Listings {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        ordinals: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Preflight closed-member center parity and stop before work above this charge.
+        #[arg(long)]
+        max_parity_crossings: Option<u64>,
+    },
+    /// Export every edge and cell in the prepared query indexes.
+    QueryListings {
+        #[arg(long)]
+        queries: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     Run {
         #[arg(long)]
         dir: PathBuf,
@@ -58,11 +114,36 @@ enum Command {
         #[arg(long)]
         ordinals: Option<PathBuf>,
     },
+    /// Calculate distance from complete values, without indexed candidate discovery.
+    Reference {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        queries: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Check only these live source lines; omitted means the complete live corpus.
+        #[arg(long)]
+        ordinals: Option<PathBuf>,
+        /// Write every complete computed distance and explicit geometry-free records.
+        #[arg(long)]
+        record_distances: bool,
+    },
 }
 
-#[derive(Clone, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Walk {
     Flood,
+    Occupied,
+}
+
+impl Walk {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flood => "flood",
+            Self::Occupied => "occupied",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -147,6 +228,8 @@ fn load_queries(path: &Path) -> Result<(Vec<LoadedQuery>, String)> {
             &geometry
         };
         let set = geometry_set_from_geojson::<Sphere>(0, geometry)?;
+        let mut norm_stats = direct::NormStats::default();
+        norm_stats.observe(&set);
         // Retain the actual projected vertices as well as the input file identity.
         let projected: Vec<_> = set.members.iter().map(|member| json!({
             "closed": member.closed,
@@ -158,8 +241,10 @@ fn load_queries(path: &Path) -> Result<(Vec<LoadedQuery>, String)> {
             "geometry_path": fs::canonicalize(&geometry_path)?,
             "geometry_sha256": spec.sha256,
             "radians_bits": format!("{:016x}", radians.to_bits()),
+            "squared_chord_threshold_bits": format!("{:016x}", S1ChordAngle::from_radians(radians).length2().to_bits()),
             "radians": radians,
             "projected": projected,
+            "vertex_norms": norm_stats,
         });
         queries.push(LoadedQuery {
             name: spec.name,
@@ -243,7 +328,8 @@ fn phase(stats: &DistancePhaseStats) -> Value {
         "settled_document_skips": stats.settled_document_skips,
         "filtered_skips": stats.filtered_skips,
         "edge_pairs": stats.edge_pairs,
-        "component_crossing_edges": stats.containment_edges,
+        "component_crossing_edges": (stats.complete_member_contains_tests == 0).then_some(stats.containment_edges),
+        "complete_member_contains_tests": stats.complete_member_contains_tests,
         "point_lookups": stats.point_lookups,
         "range_lookups": stats.range_lookups,
         "kd_nearest_calls": stats.kd_nearest_calls,
@@ -251,6 +337,13 @@ fn phase(stats: &DistancePhaseStats) -> Value {
         "geometry_locates": stats.geometry_locates,
         "stored_edge_fetches": stats.stored_edge_fetches,
         "query_contains_tests": stats.query_contains_tests,
+        "query_nodes": stats.query_nodes,
+        "query_nodes_rejected": stats.query_nodes_rejected,
+        "query_edge_bounds": stats.query_edge_bounds,
+        "boundary_rejected_ranges": stats.boundary_rejected_ranges,
+        "range_splits": stats.range_splits,
+        "occupied_leaf_levels": stats.occupied_leaf_levels,
+        "rejected_range_levels": stats.rejected_range_levels,
         "documents_added": stats.documents_added,
         "queue_pops": stats.queue_pops,
         "queue_high_water": stats.queue_high_water,
@@ -263,6 +356,7 @@ fn search(
     segments: &[Segment],
     diagnostic: bool,
     filter: Filter,
+    walk: Walk,
 ) -> Result<(Vec<u64>, Value)> {
     let mut ids = Vec::new();
     let mut search_ns = 0;
@@ -317,7 +411,8 @@ fn search(
                 "segment_id": segment.id,
                 "containment": phase(&stats.containment),
                 "covering": phase(&stats.covering),
-                "flood": phase(&stats.flood),
+                "flood": (walk == Walk::Flood).then(|| phase(&stats.flood)),
+                "occupied": (walk == Walk::Occupied).then(|| phase(&stats.occupied)),
             }));
         }
     }
@@ -385,7 +480,14 @@ fn executable_record() -> Result<Value> {
     }))
 }
 
-fn run(dir: &Path, queries: &Path, repeats: usize, filter: Filter, out: &Path) -> Result<()> {
+fn run(
+    dir: &Path,
+    queries: &Path,
+    repeats: usize,
+    filter: Filter,
+    walk: Walk,
+    out: &Path,
+) -> Result<()> {
     if repeats == 0 {
         return Err("repeats must be positive".into());
     }
@@ -404,12 +506,20 @@ fn run(dir: &Path, queries: &Path, repeats: usize, filter: Filter, out: &Path) -
     let mut results = Vec::new();
     for loaded in queries {
         let started = Instant::now();
-        let query = Distance::<Sphere>::new(loaded.set, loaded.radians, CovererOptions::default());
+        let query = Distance::<Sphere>::new_with_walk(
+            loaded.set,
+            loaded.radians,
+            CovererOptions::default(),
+            match walk {
+                Walk::Flood => DistanceWalk::Flood,
+                Walk::Occupied => DistanceWalk::Occupied,
+            },
+        );
         let preparation_ns = started.elapsed().as_nanos();
-        let (expected, warmup) = search(&query, &segments, false, filter)?;
+        let (expected, warmup) = search(&query, &segments, false, filter, walk)?;
         let mut repetitions = Vec::new();
         for _ in 0..repeats {
-            let (actual, measurement) = search(&query, &segments, false, filter)?;
+            let (actual, measurement) = search(&query, &segments, false, filter, walk)?;
             if actual != expected
                 || measurement["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
             {
@@ -417,7 +527,7 @@ fn run(dir: &Path, queries: &Path, repeats: usize, filter: Filter, out: &Path) -
             }
             repetitions.push(measurement);
         }
-        let (diagnostic_ids, diagnostic) = search(&query, &segments, true, filter)?;
+        let (diagnostic_ids, diagnostic) = search(&query, &segments, true, filter, walk)?;
         if diagnostic_ids != expected
             || diagnostic["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
         {
@@ -429,12 +539,19 @@ fn run(dir: &Path, queries: &Path, repeats: usize, filter: Filter, out: &Path) -
             "query": loaded.record,
             "preparation_ns": preparation_ns,
             "flood_cover": query.flood_cover().map(|(level, cells)| json!({"level": level, "boundary_cells": cells})),
+            "adaptive_query_cells": query.query_cell_count(),
+            "query_hierarchy_nodes": query.query_tree_node_count(),
+            "query_boundary_leaf_levels": query.query_leaf_levels(),
             "hits": expected.len(),
             "result_file": filename,
             "result_sha256": file_sha256(&out.join(&filename))?,
             "repetitions": repetitions,
             "diagnostic_replay": diagnostic,
-            "occupied_walk": null,
+            "occupied_walk": (walk == Walk::Occupied).then(|| json!({
+                "range_acceptance": false,
+                "initial_containment": "complete mapped members, existing origin rule",
+                "counter_scope": "incremental after containment and covering",
+            })),
             "peak_preparation_bytes": null,
             "complete_values_decoded": null,
             "candidate_intersects": null,
@@ -447,7 +564,7 @@ fn run(dir: &Path, queries: &Path, repeats: usize, filter: Filter, out: &Path) -
         &out.join("run.json"),
         &json!({
             "version": 1,
-            "walk": "flood",
+            "walk": walk.name(),
             "filter": filter.name(),
             "cache": "one warmup per query, repeated search on mapped segments",
             "timing": "patched ordinary search, summed per segment; diagnostic clocks are a separate replay",
@@ -534,14 +651,11 @@ fn check_projection(
     Ok(compare_projection(&projected, &indexed))
 }
 
-fn export(dir: &Path, out: &Path, ordinals: Option<&Path>) -> Result<()> {
-    let (ingest, ingest_hash) = support::read_ingest_record(dir)?;
-    let meta_hash = file_sha256(&dir.join("meta.json"))?;
-    let index = open_index(dir)?;
-    let reader = index.reader()?;
-    let searcher = reader.searcher();
-    let segments = load_segments(&searcher, &ingest)?;
-    let (selected, ordinals_hash) = if let Some(path) = ordinals {
+fn load_ordinals(
+    segments: &[Segment],
+    ordinals: Option<&Path>,
+) -> Result<(Option<BTreeSet<u64>>, Option<String>)> {
+    if let Some(path) = ordinals {
         let bytes = fs::read(path)?;
         let lines: Vec<u64> = serde_json::from_slice(&bytes)?;
         let selected: BTreeSet<_> = lines.iter().copied().collect();
@@ -549,7 +663,8 @@ fn export(dir: &Path, out: &Path, ordinals: Option<&Path>) -> Result<()> {
             return Err("ordinal list must contain unique positive integers".into());
         }
         let mut missing = selected.clone();
-        for segment in &segments {
+        // load_segments leaves deleted documents at zero, which cannot be requested here.
+        for segment in segments {
             for &line in &segment.source_lines {
                 missing.remove(&line);
             }
@@ -557,10 +672,20 @@ fn export(dir: &Path, out: &Path, ordinals: Option<&Path>) -> Result<()> {
         if !missing.is_empty() {
             return Err(format!("ordinals are not live: {missing:?}").into());
         }
-        (Some(selected), Some(sha256(&bytes)))
+        Ok((Some(selected), Some(sha256(&bytes))))
     } else {
-        (None, None)
-    };
+        Ok((None, None))
+    }
+}
+
+fn export(dir: &Path, out: &Path, ordinals: Option<&Path>) -> Result<()> {
+    let (ingest, ingest_hash) = support::read_ingest_record(dir)?;
+    let meta_hash = file_sha256(&dir.join("meta.json"))?;
+    let index = open_index(dir)?;
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    let segments = load_segments(&searcher, &ingest)?;
+    let (selected, ordinals_hash) = load_ordinals(&segments, ordinals)?;
     let geometry = searcher.schema().get_field("_geometry")?;
     let manifest_path = PathBuf::from(format!("{}.manifest.json", out.display()));
     if manifest_path.exists() {
@@ -626,17 +751,285 @@ fn export(dir: &Path, out: &Path, ordinals: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn reference(
+    dir: &Path,
+    queries: &Path,
+    out: &Path,
+    ordinals: Option<&Path>,
+    record_distances: bool,
+) -> Result<()> {
+    let (queries, manifest_hash) = load_queries(queries)?;
+    let (ingest, ingest_hash) = support::read_ingest_record(dir)?;
+    let meta_hash = file_sha256(&dir.join("meta.json"))?;
+    let index = open_index(dir)?;
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    let segments = load_segments(&searcher, &ingest)?;
+    let (selected, ordinals_hash) = load_ordinals(&segments, ordinals)?;
+    let population_documents = selected.as_ref().map_or_else(
+        || {
+            segments
+                .iter()
+                .map(|segment| segment.live.len() as usize)
+                .sum()
+        },
+        BTreeSet::len,
+    );
+    let scope = if selected.is_some() {
+        "selected source ordinals"
+    } else {
+        "complete live corpus"
+    };
+    fs::create_dir(out)?;
+    let mut results = Vec::new();
+    for loaded in queries {
+        let query = direct::DirectQuery::new(loaded.set)?;
+        let limit = S1ChordAngle::from_radians(loaded.radians);
+        let mut ids = Vec::new();
+        let mut origin_true_ids = BTreeSet::new();
+        let mut values = 0u64;
+        let mut without_geometry = 0u64;
+        let mut row_count = 0u64;
+        let distance_filename = format!("{}.distances.jsonl", loaded.name);
+        let mut distance_rows = if record_distances {
+            Some(BufWriter::new(create_file(&out.join(&distance_filename))?))
+        } else {
+            None
+        };
+        let mut origin_true_members = 0u64;
+        let mut norm_stats = direct::NormStats::default();
+        let mut nearest_inside: Option<(S1ChordAngle, u64, u32)> = None;
+        let mut nearest_outside: Option<(S1ChordAngle, u64, u32)> = None;
+        let started = Instant::now();
+        for segment in &segments {
+            let edges = segment
+                .spatial
+                .as_ref()
+                .map(|spatial| EdgeReader::<Sphere>::open(spatial.edges_bytes()))
+                .transpose()?;
+            for doc in 0..segment.max_doc {
+                if !segment.live.contains(doc) {
+                    continue;
+                }
+                let source_line = segment.source_lines[doc as usize];
+                if selected
+                    .as_ref()
+                    .is_some_and(|lines| !lines.contains(&source_line))
+                {
+                    continue;
+                }
+                let mut matched = false;
+                let mut has_geometry = false;
+                let heads = edges
+                    .as_ref()
+                    .map(|reader| reader.value_heads(doc))
+                    .transpose()?;
+                for head in heads.into_iter().flatten() {
+                    has_geometry = true;
+                    let (_, value) = edges.as_ref().unwrap().read_geometry_set(head);
+                    norm_stats.observe(&value);
+                    values += 1;
+                    let trues = value
+                        .members
+                        .iter()
+                        .filter(|member| member.closed && member.contains_hilbert_start)
+                        .count();
+                    if trues != 0 {
+                        origin_true_ids.insert(source_line);
+                        origin_true_members += trues as u64;
+                    }
+                    let computed = query
+                        .distance_with_route(&value)
+                        .map_err(|error| format!("source line {source_line}: {error}"))?;
+                    let distance = computed.distance;
+                    if let Some(writer) = &mut distance_rows {
+                        let length2 = distance.length2();
+                        let special = if length2.is_nan() {
+                            Some("nan")
+                        } else if length2 == f64::INFINITY {
+                            Some("infinity")
+                        } else if length2 < 0.0 {
+                            Some("negative")
+                        } else {
+                            None
+                        };
+                        let vertices: usize = value.members.iter().map(|m| m.vertices.len()).sum();
+                        let edge_count: usize = value
+                            .members
+                            .iter()
+                            .flat_map(|m| m.ring_offsets.windows(2))
+                            .map(|ring| match ring[1] - ring[0] {
+                                0 => 0,
+                                1 => 1,
+                                n => n - 1,
+                            })
+                            .sum();
+                        serde_json::to_writer(
+                            &mut *writer,
+                            &json!({
+                                "kind":"value", "segment_id":segment.id,
+                                "source_line":source_line, "value_head":head,
+                                "squared_chord_bits":format!("{:016x}",length2.to_bits()),
+                                "radians":special.is_none().then(|| distance.to_radians()), "special":special,
+                                "route":computed.route, "members":value.members.len(),
+                                "vertices":vertices, "edges":edge_count, "origin_true_members":trues,
+                            }),
+                        )?;
+                        writer.write_all(b"\n")?;
+                        row_count += 1;
+                    }
+                    if !distance.is_special() {
+                        if distance <= limit {
+                            if nearest_inside.is_none_or(|(best, _, _)| distance > best) {
+                                nearest_inside = Some((distance, source_line, head));
+                            }
+                        } else if nearest_outside.is_none_or(|(best, _, _)| distance < best) {
+                            nearest_outside = Some((distance, source_line, head));
+                        }
+                    }
+                    matched |= distance <= limit;
+                }
+                if !has_geometry {
+                    without_geometry += 1;
+                    if let Some(writer) = &mut distance_rows {
+                        serde_json::to_writer(
+                            &mut *writer,
+                            &json!({
+                                "kind":"no_geometry", "segment_id":segment.id,
+                                "source_line":source_line, "value_head":null,
+                            }),
+                        )?;
+                        writer.write_all(b"\n")?;
+                        row_count += 1;
+                    }
+                }
+                if matched {
+                    ids.push(source_line);
+                }
+            }
+        }
+        if let Some(writer) = &mut distance_rows {
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            assert_eq!(row_count, values + without_geometry);
+        }
+        let elapsed_ns = started.elapsed().as_nanos();
+        let rows_record = if record_distances {
+            Some(json!({
+                "file":distance_filename, "sha256":file_sha256(&out.join(&distance_filename))?,
+                "rows":row_count, "value_rows":values, "no_geometry_rows":without_geometry,
+                "distance":"complete computed minimum, independent of the threshold",
+                "route":"return path in evaluation order, not a topological classification; a later containment match can supersede an earlier edge-pair zero",
+            }))
+        } else {
+            None
+        };
+        ids.sort_unstable();
+        let filename = format!("{}.ids.json", loaded.name);
+        write_json(&out.join(&filename), &ids)?;
+        let origin_filename = format!("{}.origin-true.ids.json", loaded.name);
+        write_json(&out.join(&origin_filename), &origin_true_ids)?;
+        let threshold_neighbor = |value: Option<(S1ChordAngle, u64, u32)>| {
+            value.map(|(distance, source_line, head)| {
+                json!({
+                    "source_line": source_line, "value_head": head,
+                    "scope": scope,
+                    "squared_chord_bits": format!("{:016x}", distance.length2().to_bits()),
+                    "radians": distance.to_radians(),
+                    "absolute_gap_radians": (distance.to_radians() - limit.to_radians()).abs(),
+                })
+            })
+        };
+        results.push(json!({
+            "query": loaded.record, "hits": ids.len(), "complete_values": values,
+            "documents_without_geometry":without_geometry, "distance_rows":rows_record,
+            "stored_vertex_norms": norm_stats,
+            "nearest_value_below_or_at_threshold": threshold_neighbor(nearest_inside),
+            "nearest_value_above_threshold": threshold_neighbor(nearest_outside),
+            "elapsed_ns": elapsed_ns,
+            "timing": if record_distances {
+                "complete-value decoding, calculation, distance-row serialization and flush; not the indexed search timing"
+            } else {
+                "complete-value decoding and calculation; not the indexed search timing"
+            },
+            "cap_center": query.center(), "cap_radius_degrees": direct::CAP_RADIUS_DEGREES,
+            "outside_points": query.origins(), "initial_inside": false,
+            "origin_true_members": origin_true_members,
+            "origin_true_source_lines": origin_true_ids.len(),
+            "origin_true_file": origin_filename,
+            "result_file": filename, "result_sha256": file_sha256(&out.join(&filename))?,
+        }));
+    }
+    if file_sha256(&dir.join("meta.json"))? != meta_hash {
+        return Err("index metadata changed during the reference calculation".into());
+    }
+    write_json(
+        &out.join("reference.json"),
+        &json!({
+            "version": 1, "method": "complete values, checked exterior points, shared scalar predicates",
+            "containment_model": "complete-ring parity, false in the common cap's complement",
+            "validation": "ring offsets, closure and cap checked; polygon validity not checked",
+            "parity_checks": "two origins agree for tested points; a zero distance may end testing early",
+            "input_geometry": "stored complete values; inherits ingest projection and normalization",
+            "candidate_discovery": "document-to-values map; no cell-directory selection",
+            "scope": scope,
+            "ordinals_sha256": ordinals_hash, "population_documents": population_documents,
+            "stored_true_bits": "reported separately; the stored and reference interiors differ for these values",
+            "argv": std::env::args().collect::<Vec<_>>(), "executable": executable_record()?,
+            "index_path": fs::canonicalize(dir)?, "index_meta_sha256": meta_hash,
+            "source_ingest_sha256": ingest_hash, "source_ingest": ingest,
+            "segments": support::segments(&searcher), "query_manifest_sha256": manifest_hash,
+            "results": results,
+        }),
+    )?;
+    eprintln!("wrote {}", out.join("reference.json").display());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Args::parse().command {
+        Command::EdgePresence {
+            fresh,
+            merged,
+            references,
+            out,
+        } => {
+            if presence::export(&fresh, &merged, &references, &out)? {
+                Ok(())
+            } else {
+                Err("edge presence findings; read presence.json".into())
+            }
+        }
+        Command::References { dir, fresh, out } => references::export(&dir, &fresh, &out),
+        Command::Origins {
+            fresh,
+            merged,
+            ordinals,
+            out,
+        } => origins::export(&fresh, &merged, &ordinals, &out),
+        Command::Listings {
+            dir,
+            ordinals,
+            out,
+            max_parity_crossings,
+        } => listing::stored(&dir, &ordinals, &out, max_parity_crossings),
+        Command::QueryListings { queries, out } => listing::queries(&queries, &out),
         Command::Run {
             dir,
             queries,
-            walk: Walk::Flood,
+            walk,
             filter,
             repeats,
             out,
-        } => run(&dir, &queries, repeats, filter, &out),
+        } => run(&dir, &queries, repeats, filter, walk, &out),
         Command::Export { dir, out, ordinals } => export(&dir, &out, ordinals.as_deref()),
+        Command::Reference {
+            dir,
+            queries,
+            out,
+            ordinals,
+            record_distances,
+        } => reference(&dir, &queries, &out, ordinals.as_deref(), record_distances),
     }
 }
 

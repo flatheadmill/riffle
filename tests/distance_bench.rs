@@ -31,6 +31,14 @@ fn write(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
 
+fn json_lines(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 fn hash(path: &Path) -> String {
     format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
 }
@@ -40,6 +48,17 @@ fn point(x: f64, y: f64) -> Value {
 }
 
 fn run(index: &Path, manifest: &Path, out: &Path, filter: Option<&str>, success: bool) {
+    run_walk(index, manifest, out, filter, "flood", success);
+}
+
+fn run_walk(
+    index: &Path,
+    manifest: &Path,
+    out: &Path,
+    filter: Option<&str>,
+    walk: &str,
+    success: bool,
+) {
     let mut args = vec![
         "run",
         "--dir",
@@ -47,7 +66,7 @@ fn run(index: &Path, manifest: &Path, out: &Path, filter: Option<&str>, success:
         "--queries",
         manifest.to_str().unwrap(),
         "--walk",
-        "flood",
+        walk,
         "--repeats",
         "2",
         "--out",
@@ -57,6 +76,77 @@ fn run(index: &Path, manifest: &Path, out: &Path, filter: Option<&str>, success:
         args.extend(["--filter", filter]);
     }
     invoke("distance-bench", &args, success);
+}
+
+fn check_occupied(index: &Path, manifest: &Path, flood: &Path, out: &Path, filter: Option<&str>) {
+    run_walk(index, manifest, out, filter, "occupied", true);
+    let expected = read(&flood.join("run.json"));
+    let actual = read(&out.join("run.json"));
+    assert_eq!(actual["walk"], "occupied");
+    assert_eq!(actual["index_meta_sha256"], expected["index_meta_sha256"]);
+    assert_eq!(actual["filter"], expected["filter"]);
+    for (result, prior) in actual["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(expected["results"].as_array().unwrap())
+    {
+        let file = result["result_file"].as_str().unwrap();
+        assert_eq!(
+            fs::read(out.join(file)).unwrap(),
+            fs::read(flood.join(file)).unwrap()
+        );
+        assert_eq!(result["hits"], prior["hits"]);
+        assert!(result["flood_cover"].is_null());
+        assert!(result["adaptive_query_cells"].as_u64().unwrap() > 0);
+        assert!(result["query_hierarchy_nodes"].as_u64().unwrap() > 0);
+        let levels = result["query_boundary_leaf_levels"].as_array().unwrap();
+        assert_eq!(levels.len(), 31);
+        let leaves = levels.iter().map(|v| v.as_u64().unwrap()).sum::<u64>();
+        assert!(leaves > 0 && leaves <= result["query_hierarchy_nodes"].as_u64().unwrap());
+        assert_eq!(result["occupied_walk"]["range_acceptance"], false);
+        assert_eq!(
+            result["repetitions"][0]["deleted_doc_addresses"],
+            prior["repetitions"][0]["deleted_doc_addresses"]
+        );
+        let mut added = 0;
+        for segment in result["diagnostic_replay"]["segments"].as_array().unwrap() {
+            for phase in ["containment", "covering", "occupied"] {
+                added += segment[phase]["documents_added"].as_u64().unwrap();
+            }
+            assert!(segment["flood"].is_null());
+            let occupied = &segment["occupied"];
+            for (histogram, total) in [
+                ("occupied_leaf_levels", "stored_cells_opened"),
+                ("rejected_range_levels", "boundary_rejected_ranges"),
+            ] {
+                let levels = occupied[histogram].as_array().unwrap();
+                assert_eq!(levels.len(), 31);
+                assert_eq!(
+                    levels.iter().map(|v| v.as_u64().unwrap()).sum::<u64>(),
+                    occupied[total].as_u64().unwrap()
+                );
+            }
+            assert_eq!(
+                occupied["range_lookups"].as_u64().unwrap(),
+                6 + 4 * occupied["range_splits"].as_u64().unwrap()
+            );
+            if segment["containment"]["complete_member_contains_tests"]
+                .as_u64()
+                .unwrap()
+                > 0
+            {
+                assert!(segment["containment"]["component_crossing_edges"].is_null());
+            }
+        }
+        assert_eq!(
+            added,
+            result["hits"].as_u64().unwrap()
+                + result["repetitions"][0]["deleted_hits_removed"]
+                    .as_u64()
+                    .unwrap()
+        );
+    }
 }
 
 fn export(index: &Path, out: &Path, selected: Option<&Path>, success: bool) {
@@ -189,6 +279,13 @@ fn test_distance_bench_lifecycle() {
         json!([1, 6, 9, 10, 11, 12])
     );
     assert_eq!(read(&fresh.join("line.ids.json")), expected);
+    check_occupied(
+        &index,
+        &manifest,
+        &fresh,
+        &root.join("fresh-occupied"),
+        None,
+    );
     let report = read(&fresh.join("run.json"));
     assert_eq!(report["filter"], "none");
     assert_eq!(report["index_meta_sha256"], original_meta);
@@ -209,6 +306,15 @@ fn test_distance_bench_lifecycle() {
         3
     );
     assert_eq!(report["results"][0]["query"]["radians_bits"], bits);
+    assert_eq!(
+        report["results"][0]["query"]["squared_chord_threshold_bits"],
+        format!(
+            "{:016x}",
+            tantivy_spatial::s1chord_angle::S1ChordAngle::from_radians(2000.0 / 6371000.0)
+                .length2()
+                .to_bits()
+        )
+    );
     assert!(report["results"][0]["occupied_walk"].is_null());
     assert!(report["segments"].as_array().unwrap().len() > 1);
     let added: u64 = report["results"][0]["diagnostic_replay"]["segments"]
@@ -221,6 +327,361 @@ fn test_distance_bench_lifecycle() {
         })
         .sum();
     assert_eq!(added, 8);
+
+    let direct = root.join("direct");
+    invoke(
+        "distance-bench",
+        &[
+            "reference",
+            "--dir",
+            index.to_str().unwrap(),
+            "--queries",
+            manifest.to_str().unwrap(),
+            "--out",
+            direct.to_str().unwrap(),
+        ],
+        true,
+    );
+    for name in ["box", "point", "line"] {
+        assert_eq!(
+            read(&direct.join(format!("{name}.ids.json"))),
+            read(&fresh.join(format!("{name}.ids.json")))
+        );
+    }
+    let direct_report = read(&direct.join("reference.json"));
+    assert_eq!(direct_report["scope"], "complete live corpus");
+    assert_eq!(direct_report["population_documents"], 11);
+    for result in direct_report["results"].as_array().unwrap() {
+        assert!(result["distance_rows"].is_null());
+        assert_eq!(result["documents_without_geometry"], 1);
+        assert_eq!(
+            result["nearest_value_below_or_at_threshold"]["scope"],
+            "complete live corpus"
+        );
+        assert_eq!(
+            result["nearest_value_above_threshold"]["scope"],
+            "complete live corpus"
+        );
+        let threshold = 2000.0 / 6371000.0;
+        assert!(
+            result["nearest_value_below_or_at_threshold"]["radians"]
+                .as_f64()
+                .unwrap()
+                <= threshold
+        );
+        assert!(
+            result["nearest_value_above_threshold"]["radians"]
+                .as_f64()
+                .unwrap()
+                > threshold
+        );
+    }
+    assert!(direct_report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|q| q["origin_true_members"] == 0));
+
+    let reference_selection = root.join("reference-selection.json");
+    write(&reference_selection, &json!([1, 6, 13]));
+    let subset_reference = root.join("subset-reference");
+    invoke(
+        "distance-bench",
+        &[
+            "reference",
+            "--dir",
+            index.to_str().unwrap(),
+            "--queries",
+            manifest.to_str().unwrap(),
+            "--out",
+            subset_reference.to_str().unwrap(),
+            "--ordinals",
+            reference_selection.to_str().unwrap(),
+            "--record-distances",
+        ],
+        true,
+    );
+    let subset_report = read(&subset_reference.join("reference.json"));
+    assert_eq!(subset_report["scope"], "selected source ordinals");
+    assert_eq!(subset_report["population_documents"], 3);
+    assert_eq!(subset_report["ordinals_sha256"], hash(&reference_selection));
+    for result in subset_report["results"].as_array().unwrap() {
+        assert_eq!(
+            result["nearest_value_below_or_at_threshold"]["scope"],
+            "selected source ordinals"
+        );
+        assert_eq!(result["complete_values"], 2);
+        assert_eq!(result["documents_without_geometry"], 1);
+        let row_record = &result["distance_rows"];
+        assert_eq!(row_record["rows"], 3);
+        assert_eq!(row_record["value_rows"], 2);
+        assert_eq!(row_record["no_geometry_rows"], 1);
+        let path = subset_reference.join(row_record["file"].as_str().unwrap());
+        assert_eq!(row_record["sha256"], hash(&path));
+        let mut rows = json_lines(&path);
+        rows.sort_by_key(|row| row["source_line"].as_u64().unwrap());
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["source_line"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 6, 13]
+        );
+        for row in &rows[..2] {
+            assert_eq!(row["kind"], "value");
+            assert!(row["segment_id"].is_string());
+            assert!(row["value_head"].is_u64());
+            assert!(row["special"].is_null());
+            let distance = f64::from_bits(
+                u64::from_str_radix(row["squared_chord_bits"].as_str().unwrap(), 16).unwrap(),
+            );
+            let threshold = f64::from_bits(
+                u64::from_str_radix(
+                    result["query"]["squared_chord_threshold_bits"]
+                        .as_str()
+                        .unwrap(),
+                    16,
+                )
+                .unwrap(),
+            );
+            assert!(distance <= threshold);
+            assert!(row["radians"].as_f64().unwrap().is_finite());
+            assert!(row["members"].as_u64().unwrap() > 0);
+            assert!(row["vertices"].as_u64().unwrap() > 0);
+            assert!(row["edges"].as_u64().unwrap() > 0);
+            assert_eq!(row["origin_true_members"], 0);
+            assert!([
+                "edge_minimum",
+                "query_vertex_in_candidate",
+                "candidate_vertex_in_query"
+            ]
+            .contains(&row["route"].as_str().unwrap()));
+        }
+        assert_eq!(rows[2]["kind"], "no_geometry");
+        assert!(rows[2]["value_head"].is_null());
+        assert!(rows[2].get("squared_chord_bits").is_none());
+        assert_eq!(
+            read(&subset_reference.join(result["result_file"].as_str().unwrap())),
+            json!([1, 6])
+        );
+    }
+    let full_rows = root.join("full-reference-rows");
+    invoke(
+        "distance-bench",
+        &[
+            "reference",
+            "--dir",
+            index.to_str().unwrap(),
+            "--queries",
+            manifest.to_str().unwrap(),
+            "--out",
+            full_rows.to_str().unwrap(),
+            "--record-distances",
+        ],
+        true,
+    );
+    let full_report = read(&full_rows.join("reference.json"));
+    assert_eq!(full_report["scope"], "complete live corpus");
+    for result in full_report["results"].as_array().unwrap() {
+        assert_eq!(result["distance_rows"]["rows"], 11);
+        let file = result["result_file"].as_str().unwrap();
+        assert_eq!(
+            fs::read(full_rows.join(file)).unwrap(),
+            fs::read(direct.join(file)).unwrap()
+        );
+    }
+    for selection in [json!([2]), json!([1, 1]), json!([0])] {
+        write(&reference_selection, &selection);
+        let failed_reference = root.join("bad-reference-selection");
+        invoke(
+            "distance-bench",
+            &[
+                "reference",
+                "--dir",
+                index.to_str().unwrap(),
+                "--queries",
+                manifest.to_str().unwrap(),
+                "--out",
+                failed_reference.to_str().unwrap(),
+                "--ordinals",
+                reference_selection.to_str().unwrap(),
+            ],
+            false,
+        );
+        assert!(!failed_reference.exists());
+    }
+
+    let listing_selection = root.join("listing-selection.json");
+    write(&listing_selection, &json!([1, 6, 9, 10, 11, 12, 13]));
+    let fresh_listings = root.join("fresh-listings");
+    invoke(
+        "distance-bench",
+        &[
+            "listings",
+            "--dir",
+            index.to_str().unwrap(),
+            "--ordinals",
+            listing_selection.to_str().unwrap(),
+            "--out",
+            fresh_listings.to_str().unwrap(),
+        ],
+        true,
+    );
+    let listing_manifest = read(&fresh_listings.join("manifest.json"));
+    assert_eq!(listing_manifest["version"], 3);
+    assert!(listing_manifest["omitted_cells"].as_u64().unwrap() > 0);
+    assert_eq!(
+        listing_manifest["omitted_sha256"],
+        hash(&fresh_listings.join("omitted.jsonl"))
+    );
+    assert_eq!(listing_manifest["identity"]["population_documents"], 7);
+    assert_eq!(
+        listing_manifest["identity"]["unindexed_source_lines"],
+        json!([13])
+    );
+    assert_eq!(
+        listing_manifest["members_sha256"],
+        hash(&fresh_listings.join("members.jsonl"))
+    );
+    assert_eq!(
+        listing_manifest["listings_sha256"],
+        hash(&fresh_listings.join("listings.jsonl"))
+    );
+    assert!(
+        listing_manifest["directory_cells_scanned"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(listing_manifest["identity"]["parity_preflight"].is_null());
+    let budgeted = root.join("budgeted-listings");
+    invoke(
+        "distance-bench",
+        &[
+            "listings",
+            "--dir",
+            index.to_str().unwrap(),
+            "--ordinals",
+            listing_selection.to_str().unwrap(),
+            "--out",
+            budgeted.to_str().unwrap(),
+            "--max-parity-crossings",
+            "18446744073709551615",
+        ],
+        true,
+    );
+    let budget_manifest = read(&budgeted.join("manifest.json"));
+    let preflight = &budget_manifest["identity"]["parity_preflight"];
+    assert_eq!(preflight["exceeded"], false);
+    let charge = preflight["upper_bound_crossing_tests"].as_u64().unwrap();
+    assert!(charge > 0);
+    let actual = budget_manifest["identity"]["actual_parity_crossing_tests"]
+        .as_u64()
+        .unwrap();
+    assert!(actual > 0 && actual <= charge);
+    assert_eq!(
+        listing_manifest["identity"]["actual_parity_crossing_tests"],
+        actual
+    );
+    let sum: u64 = preflight["closed_members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| {
+            let expected = 2
+                * member["edges"].as_u64().unwrap()
+                * (member["listing_centers"].as_u64().unwrap()
+                    + member["omitted_centers"].as_u64().unwrap());
+            assert_eq!(
+                member["upper_bound_crossing_tests"].as_u64().unwrap(),
+                expected
+            );
+            expected
+        })
+        .sum();
+    assert_eq!(sum, charge);
+    for file in ["members.jsonl", "listings.jsonl", "omitted.jsonl"] {
+        assert_eq!(
+            fs::read(budgeted.join(file)).unwrap(),
+            fs::read(fresh_listings.join(file)).unwrap()
+        );
+    }
+    for (limit, success) in [(charge, true), (charge - 1, false)] {
+        let out = root.join(format!("charge-{limit}"));
+        invoke(
+            "distance-bench",
+            &[
+                "listings",
+                "--dir",
+                index.to_str().unwrap(),
+                "--ordinals",
+                listing_selection.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+                "--max-parity-crossings",
+                &limit.to_string(),
+            ],
+            success,
+        );
+        if success {
+            assert!(out.join("manifest.json").exists());
+        } else {
+            let exhausted = read(&out.join("budget-exceeded.json"));
+            assert_eq!(exhausted["status"], "not completed");
+            assert_eq!(
+                exhausted["parity_preflight"]["upper_bound_crossing_tests"],
+                charge
+            );
+            assert_eq!(exhausted["parity_preflight"]["exceeded"], true);
+            assert!(!out.join("manifest.json").exists());
+            assert!(!out.join("members.jsonl").exists());
+        }
+    }
+    let canonical_members = |out: &Path| {
+        let mut members: Vec<_> = json_lines(&out.join("members.jsonl"))
+            .into_iter()
+            .map(|m| {
+                (
+                    m["source_line"].as_u64().unwrap(),
+                    m["member_in_value"].as_u64().unwrap(),
+                    m["edges"].clone(),
+                )
+            })
+            .collect();
+        members.sort_by_key(|m| (m.0, m.1));
+        members
+    };
+    assert_eq!(canonical_members(&fresh_listings).len(), 7);
+    for member in json_lines(&fresh_listings.join("members.jsonl")) {
+        assert_eq!(
+            member["frame_checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|sample| sample["face"] == sample["preferred_face"])
+                .count(),
+            2
+        );
+    }
+    for listing in json_lines(&fresh_listings.join("listings.jsonl")) {
+        for padding in ["nominal", "padded", "support"] {
+            assert_eq!(listing["bounds_bits"][padding].as_array().unwrap().len(), 4);
+        }
+        assert_eq!(listing["center_bits"].as_array().unwrap().len(), 3);
+        assert!(listing["complete_center_inside"].is_boolean());
+    }
+    let query_listings = root.join("query-listings");
+    invoke(
+        "distance-bench",
+        &[
+            "query-listings",
+            "--queries",
+            manifest.to_str().unwrap(),
+            "--out",
+            query_listings.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(read(&query_listings.join("manifest.json"))["members"], 3);
 
     let all = root.join("all.jsonl");
     export(&index, &all, None, true);
@@ -274,6 +735,31 @@ fn test_distance_bench_lifecycle() {
     );
     let merged = root.join("merged-run");
     run(&index, &manifest, &merged, None, true);
+    let merged_listings = root.join("merged-listings");
+    invoke(
+        "distance-bench",
+        &[
+            "listings",
+            "--dir",
+            index.to_str().unwrap(),
+            "--ordinals",
+            listing_selection.to_str().unwrap(),
+            "--out",
+            merged_listings.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(
+        canonical_members(&fresh_listings),
+        canonical_members(&merged_listings)
+    );
+    check_occupied(
+        &index,
+        &manifest,
+        &merged,
+        &root.join("merged-occupied"),
+        None,
+    );
     for name in ["box", "point", "line"] {
         assert_eq!(
             read(&merged.join(format!("{name}.ids.json"))),
@@ -302,8 +788,30 @@ fn test_distance_bench_lifecycle() {
     writer.delete_term(Term::from_field_u64(field, 6));
     writer.commit().unwrap();
     writer.wait_merging_threads().unwrap();
+    let deleted_listings = root.join("deleted-listings");
+    invoke(
+        "distance-bench",
+        &[
+            "listings",
+            "--dir",
+            index.to_str().unwrap(),
+            "--ordinals",
+            listing_selection.to_str().unwrap(),
+            "--out",
+            deleted_listings.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(!deleted_listings.exists());
     let deleted = root.join("deleted-run");
     run(&index, &manifest, &deleted, None, true);
+    check_occupied(
+        &index,
+        &manifest,
+        &deleted,
+        &root.join("deleted-occupied"),
+        None,
+    );
     assert_eq!(
         read(&deleted.join("box.ids.json")),
         json!([1, 8, 9, 10, 11, 12, 14])
@@ -315,6 +823,13 @@ fn test_distance_bench_lifecycle() {
     );
     let filtered = root.join("deleted-live");
     run(&index, &manifest, &filtered, Some("live"), true);
+    check_occupied(
+        &index,
+        &manifest,
+        &filtered,
+        &root.join("live-occupied"),
+        Some("live"),
+    );
     let filtered_report = read(&filtered.join("run.json"));
     assert_eq!(filtered_report["filter"], "live");
     assert_eq!(
@@ -367,6 +882,62 @@ fn test_distance_bench_lifecycle() {
 }
 
 #[test]
+fn test_reference_failure_identifies_source_without_completion() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let source = root.join("source.jsonl");
+    let near = point(-85.2, 44.7);
+    let far = point(90.0, 0.0);
+    fs::write(
+        &source,
+        [near.clone(), far]
+            .iter()
+            .map(|geometry| json!({"type":"Feature", "geometry":geometry}).to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let index = root.join("index");
+    invoke(
+        "ingest",
+        &[
+            "--input",
+            source.to_str().unwrap(),
+            "--dir",
+            index.to_str().unwrap(),
+            "--source-ordinal",
+        ],
+        true,
+    );
+    let query = root.join("query.json");
+    write(&query, &near);
+    let manifest = root.join("queries.json");
+    write(
+        &manifest,
+        &json!({"version":1, "queries":[{
+            "name":"point", "geometry":"query.json", "sha256":hash(&query),
+            "radians_bits":format!("{:016x}", 0.001f64.to_bits())
+        }]}),
+    );
+    let out = root.join("reference");
+    let failed = invoke(
+        "distance-bench",
+        &[
+            "reference",
+            "--dir",
+            index.to_str().unwrap(),
+            "--queries",
+            manifest.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("source line 2"));
+    assert!(!out.join("reference.json").exists());
+    assert!(!out.join("point.ids.json").exists());
+}
+
+#[test]
 fn test_ingest_append_requires_matching_surface() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("source.jsonl");
@@ -408,4 +979,344 @@ fn test_ingest_append_requires_matching_surface() {
         assert!(String::from_utf8_lossy(&refused.stderr).contains("schema"));
         assert_eq!(hash(&index.join("meta.json")), before);
     }
+}
+
+#[test]
+fn test_origin_export_uses_whole_cells_and_checks_restrictions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source.jsonl");
+    let feature = json!({"type":"Feature", "properties":{}, "geometry":point(-85.2,44.7)});
+    fs::write(&source, (feature.to_string() + "\n").repeat(4)).unwrap();
+    let fresh = root.join("fresh");
+    invoke(
+        "ingest",
+        &[
+            "--input",
+            source.to_str().unwrap(),
+            "--dir",
+            fresh.to_str().unwrap(),
+            "--source-ordinal",
+            "--batch-size",
+            "1",
+        ],
+        true,
+    );
+    let merged = root.join("merged");
+    fs::create_dir(&merged).unwrap();
+    for entry in fs::read_dir(&fresh).unwrap() {
+        let entry = entry.unwrap();
+        assert!(entry.path().is_file());
+        fs::copy(entry.path(), merged.join(entry.file_name())).unwrap();
+    }
+    invoke(
+        "merge",
+        &[
+            "--dir",
+            merged.to_str().unwrap(),
+            "--target",
+            "1",
+            "--segments",
+            "2",
+        ],
+        true,
+    );
+    let selection = root.join("ordinals.json");
+    write(&selection, &json!([1]));
+    let out = root.join("origins");
+    let args = [
+        "origins",
+        "--fresh",
+        fresh.to_str().unwrap(),
+        "--merged",
+        merged.to_str().unwrap(),
+        "--ordinals",
+        selection.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    invoke("distance-bench", &args, true);
+    let report = read(&out.join("origins.json"));
+    assert_eq!(report["documents"], 4);
+    assert_eq!(report["sha256"], hash(&out.join("origins.jsonl")));
+    let rows = json_lines(&out.join("origins.jsonl"));
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert_eq!(row["classification"], "rewritten");
+        let listing = row["listing"].as_array().unwrap();
+        assert_eq!(listing.len(), 4);
+        assert_eq!(
+            listing
+                .iter()
+                .map(|item| item["source_line"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert!(row["overlapping_fresh_cells"].as_array().unwrap().len() >= 4);
+    }
+    invoke("distance-bench", &args, false);
+    assert_eq!(read(&out.join("origins.json")), report);
+    let references = root.join("references");
+    let reference_args = [
+        "references",
+        "--dir",
+        merged.to_str().unwrap(),
+        "--fresh",
+        fresh.to_str().unwrap(),
+        "--out",
+        references.to_str().unwrap(),
+    ];
+    invoke("distance-bench", &reference_args, true);
+    let distribution = read(&references.join("references.json"));
+    let member_rows = json_lines(&references.join("members.jsonl"));
+    assert_eq!(distribution["members"], 4);
+    assert_eq!(distribution["unlisted_nonempty_members"]["expected"], 0);
+    assert_eq!(distribution["unlisted_nonempty_members"]["rows"], 0);
+    assert_eq!(
+        distribution["unlisted_nonempty_members"]["sha256"],
+        hash(&references.join("unlisted-nonempty-members.jsonl"))
+    );
+    assert!(fs::read(references.join("unlisted-nonempty-members.jsonl"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        distribution["member_rows"]["sha256"],
+        hash(&references.join("members.jsonl"))
+    );
+    assert_eq!(distribution["storage"]["section_lengths_checked"], true);
+    assert_eq!(
+        distribution["fresh"]["sections"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(
+        distribution["summary"]["counts"]["references"],
+        4 * rows.len()
+    );
+    assert_eq!(member_rows.len(), 4);
+    let mut source_lines: Vec<_> = member_rows
+        .iter()
+        .map(|r| r["source_line"].as_u64().unwrap())
+        .collect();
+    source_lines.sort_unstable();
+    assert_eq!(source_lines, [1, 2, 3, 4]);
+    for member in member_rows {
+        assert_eq!(member["member_in_value"], 0);
+        assert_eq!(member["kind"], "Point");
+        assert_eq!(member["complete_edges"], 1);
+        assert_eq!(member["counts"]["references"], rows.len());
+        assert_eq!(member["derived_listing_and_docid_bytes"], 17 * rows.len());
+    }
+    for entry in distribution["concentration"].as_array().unwrap() {
+        assert_eq!(entry["members_included"], 4);
+        assert_eq!(entry["share"], 1.0);
+    }
+    let presence = root.join("presence");
+    let reference_report = references.join("references.json");
+    let presence_args = [
+        "edge-presence",
+        "--fresh",
+        fresh.to_str().unwrap(),
+        "--merged",
+        merged.to_str().unwrap(),
+        "--references",
+        reference_report.to_str().unwrap(),
+        "--out",
+        presence.to_str().unwrap(),
+    ];
+    invoke("distance-bench", &presence_args, true);
+    let presence_report = read(&presence.join("presence.json"));
+    assert_eq!(presence_report["pass"], true);
+    assert_eq!(
+        presence_report["references"]["sha256"],
+        hash(&reference_report)
+    );
+    for result in presence_report["results"].as_array().unwrap() {
+        assert_eq!(result["counts"]["real_edges"], 4);
+        assert_eq!(result["counts"]["vertices"], 4);
+        assert_eq!(result["counts"]["missing_real_edges"], 0);
+        assert_eq!(result["counts"]["invalid_listing_occurrences"], 0);
+        assert_eq!(result["every_real_member_edge_is_listed"], true);
+        assert_eq!(result["every_listed_index_is_a_real_member_edge"], true);
+        for key in ["missing_edges", "invalid_occurrences"] {
+            let file = presence.join(result[key]["file"].as_str().unwrap());
+            assert_eq!(result[key]["sha256"], hash(&file));
+            assert!(fs::read(file).unwrap().is_empty());
+        }
+    }
+    invoke("distance-bench", &presence_args, false);
+    let wrong_reference = root.join("wrong-reference.json");
+    let mut wrong = distribution.clone();
+    wrong["summary"]["counts"]["edge_occurrences"] = json!(999);
+    write(&wrong_reference, &wrong);
+    let failed_presence = root.join("failed-presence");
+    let rejected = invoke(
+        "distance-bench",
+        &[
+            "edge-presence",
+            "--fresh",
+            fresh.to_str().unwrap(),
+            "--merged",
+            merged.to_str().unwrap(),
+            "--references",
+            wrong_reference.to_str().unwrap(),
+            "--out",
+            failed_presence.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("totals differ"));
+    assert!(!failed_presence.join("presence.json").exists());
+    invoke("distance-bench", &reference_args, false);
+    assert_eq!(read(&references.join("references.json")), distribution);
+    let invalid_references = root.join("invalid-references");
+    let rejected = invoke(
+        "distance-bench",
+        &[
+            "references",
+            "--dir",
+            fresh.to_str().unwrap(),
+            "--fresh",
+            fresh.to_str().unwrap(),
+            "--out",
+            invalid_references.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("one final segment"));
+    assert!(!invalid_references.exists());
+    let identity = root.join("identity");
+    invoke(
+        "distance-bench",
+        &[
+            "origins",
+            "--fresh",
+            merged.to_str().unwrap(),
+            "--merged",
+            merged.to_str().unwrap(),
+            "--ordinals",
+            selection.to_str().unwrap(),
+            "--out",
+            identity.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert!(json_lines(&identity.join("origins.jsonl"))
+        .iter()
+        .all(|row| row["classification"] == "source_disjoint"));
+
+    let invalid = root.join("invalid");
+    let result = invoke(
+        "distance-bench",
+        &[
+            "origins",
+            "--fresh",
+            merged.to_str().unwrap(),
+            "--merged",
+            fresh.to_str().unwrap(),
+            "--ordinals",
+            selection.to_str().unwrap(),
+            "--out",
+            invalid.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("one final segment"));
+    assert!(!invalid.exists());
+
+    let multi = root.join("multi");
+    fs::create_dir(&multi).unwrap();
+    let schema = riffle::open_index(&merged).unwrap().schema();
+    let index = riffle::create_index(&multi, schema.clone()).unwrap();
+    let mut writer = index
+        .writer_with_num_threads::<tantivy::TantivyDocument>(1, 15_000_000)
+        .unwrap();
+    let mut document = tantivy::TantivyDocument::new();
+    document.add_u64(schema.get_field("source_line").unwrap(), 1);
+    let geometry = serde_json::to_vec(&point(-85.2, 44.7)).unwrap();
+    document.add_custom(schema.get_field("geometry").unwrap(), &geometry);
+    document.add_custom(schema.get_field("geometry").unwrap(), &geometry);
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    fs::copy(
+        merged.join("source-ingest.json"),
+        multi.join("source-ingest.json"),
+    )
+    .unwrap();
+    let multi_out = root.join("multi-out");
+    let result = invoke(
+        "distance-bench",
+        &[
+            "origins",
+            "--fresh",
+            multi.to_str().unwrap(),
+            "--merged",
+            multi.to_str().unwrap(),
+            "--ordinals",
+            selection.to_str().unwrap(),
+            "--out",
+            multi_out.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("exactly one geometry value"));
+    assert!(!multi_out.exists());
+    let rejected = invoke(
+        "distance-bench",
+        &[
+            "references",
+            "--dir",
+            multi.to_str().unwrap(),
+            "--fresh",
+            multi.to_str().unwrap(),
+            "--out",
+            multi_out.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("exactly one geometry value"));
+    assert!(!multi_out.exists());
+
+    let index = riffle::open_index(&merged).unwrap();
+    let mut writer = index
+        .writer_with_num_threads::<tantivy::TantivyDocument>(1, 15_000_000)
+        .unwrap();
+    writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+    let field = index.schema().get_field("source_line").unwrap();
+    writer.delete_term(Term::from_field_u64(field, 2));
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    let deleted = root.join("deleted-origins");
+    let result = invoke(
+        "distance-bench",
+        &[
+            "origins",
+            "--fresh",
+            fresh.to_str().unwrap(),
+            "--merged",
+            merged.to_str().unwrap(),
+            "--ordinals",
+            selection.to_str().unwrap(),
+            "--out",
+            deleted.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("no deleted documents"));
+    assert!(!deleted.exists());
+    let rejected = invoke(
+        "distance-bench",
+        &[
+            "references",
+            "--dir",
+            merged.to_str().unwrap(),
+            "--fresh",
+            fresh.to_str().unwrap(),
+            "--out",
+            deleted.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("no deleted documents"));
+    assert!(!deleted.exists());
 }
