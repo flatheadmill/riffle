@@ -117,7 +117,7 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
         assert_eq!(levels.len(), 31);
         let leaves = levels.iter().map(|v| v.as_u64().unwrap()).sum::<u64>();
         assert!(leaves > 0 && leaves <= result["query_hierarchy_nodes"].as_u64().unwrap());
-        assert_eq!(result["occupied_walk"]["range_acceptance"], false);
+        assert_eq!(result["occupied_walk"]["range_acceptance"], true);
         assert_eq!(
             result["repetitions"][0]["deleted_doc_addresses"],
             prior["repetitions"][0]["deleted_doc_addresses"]
@@ -129,6 +129,30 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
             }
             assert!(segment["flood"].is_null());
             let occupied = &segment["occupied"];
+            let acceptance = &occupied["acceptance"];
+            let count = |key: &str| acceptance[key].as_u64().unwrap();
+            let ranges = count("accepted_ranges");
+            assert_eq!(
+                ranges,
+                count("hint_accepts") + count("vertex_accepts") + count("edge_accepts")
+            );
+            assert_eq!(
+                count("bulk_shape_refs") + count("bulk_sidecar_refs"),
+                count("bulk_seen_skips")
+                    + count("bulk_filtered_skips")
+                    + count("bulk_repeat_skips")
+                    + count("bulk_documents_added")
+            );
+            if mode == "ignore" {
+                assert_eq!(count("bulk_sidecar_refs"), 0);
+                assert_eq!(
+                    count("bulk_cells_decoded"),
+                    count("accepted_positions") - count("accepted_leaves")
+                );
+            } else {
+                assert_eq!(count("bulk_shape_refs"), 0);
+                assert_eq!(count("bulk_cells_decoded"), 0);
+            }
             for (histogram, total) in [
                 ("occupied_leaf_levels", "stored_cells_opened"),
                 ("rejected_range_levels", "boundary_rejected_ranges"),

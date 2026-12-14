@@ -372,6 +372,30 @@ fn phase(stats: &DistancePhaseStats) -> Value {
     })
 }
 
+fn occupied_phase(stats: &DistancePhaseStats) -> Value {
+    let mut counters = phase(stats);
+    counters["acceptance"] = json!({
+        "hint_tests": stats.hint_tests,
+        "hint_accepts": stats.hint_accepts,
+        "vertex_tests": stats.vertex_tests,
+        "vertex_accepts": stats.vertex_accepts,
+        "edge_tests": stats.edge_tests,
+        "edge_accepts": stats.edge_accepts,
+        "accepted_ranges": stats.accepted_ranges,
+        "accepted_range_levels": stats.accepted_range_levels,
+        "accepted_leaves": stats.accepted_leaves,
+        "accepted_positions": stats.accepted_positions,
+        "bulk_sidecar_refs": stats.bulk_sidecar_refs,
+        "bulk_cells_decoded": stats.bulk_cells_decoded,
+        "bulk_shape_refs": stats.bulk_shape_refs,
+        "bulk_seen_skips": stats.bulk_seen_skips,
+        "bulk_filtered_skips": stats.bulk_filtered_skips,
+        "bulk_repeat_skips": stats.bulk_repeat_skips,
+        "bulk_documents_added": stats.bulk_documents_added,
+    });
+    counters
+}
+
 fn search(
     query: &Distance<Sphere>,
     segments: &[Segment],
@@ -447,7 +471,7 @@ fn search(
                 "containment": phase(&stats.containment),
                 "covering": phase(&stats.covering),
                 "flood": (walk == Walk::Flood).then(|| phase(&stats.flood)),
-                "occupied": (walk == Walk::Occupied).then(|| phase(&stats.occupied)),
+                "occupied": (walk == Walk::Occupied).then(|| occupied_phase(&stats.occupied)),
             }));
         }
     }
@@ -584,7 +608,7 @@ fn run(
             "repetitions": repetitions,
             "diagnostic_replay": diagnostic,
             "occupied_walk": (walk == Walk::Occupied).then(|| json!({
-                "range_acceptance": false,
+                "range_acceptance": true,
                 "initial_containment": "complete mapped members, existing origin rule",
                 "counter_scope": "incremental after containment and covering",
             })),

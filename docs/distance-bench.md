@@ -5,13 +5,17 @@ includes query-component containment,
 covering traversal and the uniform flood. The covering traversal already
 performs positive-distance tests. None of these is an Intersects prepass.
 
-`--walk occupied` is an experimental reject/rim control. It retains the covering
-traversal and final exact decisions, but replaces uniform boundary preparation
-and flood with an adaptive query hierarchy and occupied stored ranges. The
-initial containment phase tests complete mapped members using the existing
-origin rule. This helper makes two ring passes; it is not the independent
-complete-value reference. No bulk containment or range acceptance is enabled.
-Neither selector reads `.docids`.
+`--walk occupied` is experimental. It keeps the covering traversal but
+searches an adaptive query hierarchy against occupied stored ranges instead
+of preparing a uniform flood. Initial containment tests complete mapped
+members using the existing origin rule. A range can be accepted if a point
+on the query is close enough to cover its enclosing cell, including clipping
+and rounding allowances. Remaining candidates still need individual tests.
+
+Acceptance assumes every listed shape has a point in the enlarged cell.
+An edge near the cell or a correctly marked interior center is enough.
+Agreement on result sets alone does not establish this property. Other
+listings of the same document can hide a misplaced reference.
 
 ## Build
 
@@ -115,6 +119,11 @@ benchmark. The report names the mode. Repetition checks compare deleted
 segment/doc addresses as well as live source ordinals. Source identity is
 `(source hash, source_line)`, not the ordinal alone.
 
+The default `--docids ignore` resolves accepted shapes to documents from
+the geometry directory. Use `--docids sidecar` to read the document ids
+directly instead. This requires a sidecar on every nonempty spatial
+segment. Flood does not use it. Compare both modes on the same index.
+
 Preparation is timed once. One untimed warmup precedes repeated search. Search
 time is the sum of per-segment calls; opening readers, identity checks, result
 extraction, sorting and file serialization are outside that time. This is a
@@ -143,16 +152,19 @@ deleted hits under `--filter none`; result counts exclude them. Allocation peak,
 complete-value decode count and a separate Intersects result are not measured;
 those fields are null.
 
-The occupied phase reports stored range splits, boundary-rejected ranges,
-query nodes examined/rejected and point-to-edge bounds. Two 31-entry arrays
-count opened stored leaves and rejected ranges by cell level. Its queue counters
-describe stored ranges. These are incremental after containment and covering,
-not the cost of an isolated boundary query. Adaptive query-cell and hierarchy
-node counts describe preparation; the uniform flood cover is null for this
-selector. Query boundary-leaf levels exclude edge-free interior cells and show
-whether the query hierarchy has mixed coarse and fine leaves. An acceptance-disabled control can still be expensive inside a
-large polygon because covering is unchanged. Do not infer broad-query speed
-from this first traversal comparison.
+The occupied queue counts ranges after containment and covering. Each pop
+splits, rejects, skips an already settled leaf, accepts a range or visits a
+leaf. Level counts distinguish visits, rejections and acceptances.
+`acceptance` separates inherited vertex, query node vertex and query edge
+tests. It also records the number of directory positions covered, references
+read and new documents added. The last count is part of `documents_added`,
+not in addition to it.
+
+With the sidecar, each accepted reference supplies a document id. Without
+it, the same reference supplies a shape, which may already have been seen.
+This can change the breakdown of skips but not the number of references
+or additions. An accepted singleton reuses the leaf precheck and does not
+count as an additional decode.
 
 Preserve the fresh index, merge a copy, then repeat against the copy. Use the
 same recorded binary and manifests and compare the ordinal arrays. Timings
