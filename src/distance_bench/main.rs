@@ -100,6 +100,9 @@ enum Command {
         /// Pass live-document eligibility into the distance query.
         #[arg(long, value_enum, default_value_t = Filter::None)]
         filter: Filter,
+        /// Open the optional document id file, or ignore it even when present.
+        #[arg(long, value_enum, default_value_t = DocIds::Ignore)]
+        docids: DocIds,
         #[arg(long, default_value_t = 5)]
         repeats: usize,
         #[arg(long)]
@@ -142,6 +145,21 @@ impl Walk {
         match self {
             Self::Flood => "flood",
             Self::Occupied => "occupied",
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DocIds {
+    Ignore,
+    Sidecar,
+}
+
+impl DocIds {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Sidecar => "sidecar",
         }
     }
 }
@@ -360,6 +378,7 @@ fn search(
     diagnostic: bool,
     filter: Filter,
     walk: Walk,
+    docids: DocIds,
 ) -> Result<(Vec<u64>, Value)> {
     let mut ids = Vec::new();
     let mut search_ns = 0;
@@ -372,7 +391,19 @@ fn search(
             continue;
         };
         // Reader setup is not part of the timed query.
-        let cells = CellIndexReader::open(spatial.cells_bytes())?;
+        let cells = match docids {
+            DocIds::Ignore => CellIndexReader::open(spatial.cells_bytes())?,
+            DocIds::Sidecar => {
+                let reader = CellIndexReader::open_with_doc_ids(
+                    spatial.cells_bytes(),
+                    spatial.doc_ids_bytes(),
+                )?;
+                if reader.cell_count() != 0 && reader.doc_ids_data.is_empty() {
+                    return Err(format!("missing .docids for segment {}", segment.id).into());
+                }
+                reader
+            }
+        };
         let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
         let mut resolver = EdgeResolver::new(vec![edges]);
         let mut stats = DistanceStats::default();
@@ -412,6 +443,7 @@ fn search(
         if diagnostic {
             diagnostics.push(json!({
                 "segment_id": segment.id,
+                "docids_bytes": spatial.doc_ids_bytes().len(),
                 "containment": phase(&stats.containment),
                 "covering": phase(&stats.covering),
                 "flood": (walk == Walk::Flood).then(|| phase(&stats.flood)),
@@ -489,6 +521,7 @@ fn run(
     repeats: usize,
     filter: Filter,
     walk: Walk,
+    docids: DocIds,
     out: &Path,
 ) -> Result<()> {
     if repeats == 0 {
@@ -519,10 +552,10 @@ fn run(
             },
         );
         let preparation_ns = started.elapsed().as_nanos();
-        let (expected, warmup) = search(&query, &segments, false, filter, walk)?;
+        let (expected, warmup) = search(&query, &segments, false, filter, walk, docids)?;
         let mut repetitions = Vec::new();
         for _ in 0..repeats {
-            let (actual, measurement) = search(&query, &segments, false, filter, walk)?;
+            let (actual, measurement) = search(&query, &segments, false, filter, walk, docids)?;
             if actual != expected
                 || measurement["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
             {
@@ -530,7 +563,7 @@ fn run(
             }
             repetitions.push(measurement);
         }
-        let (diagnostic_ids, diagnostic) = search(&query, &segments, true, filter, walk)?;
+        let (diagnostic_ids, diagnostic) = search(&query, &segments, true, filter, walk, docids)?;
         if diagnostic_ids != expected
             || diagnostic["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
         {
@@ -571,7 +604,7 @@ fn run(
             "filter": filter.name(),
             "cache": "one warmup per query, repeated search on mapped segments",
             "timing": "patched ordinary search, summed per segment; diagnostic clocks are a separate replay",
-            "docids": "not used by this path",
+            "docids": docids.name(),
             "argv": std::env::args().collect::<Vec<_>>(),
             "executable": executable_record()?,
             "index_path": fs::canonicalize(dir)?,
@@ -1022,9 +1055,10 @@ fn main() -> Result<()> {
             queries,
             walk,
             filter,
+            docids,
             repeats,
             out,
-        } => run(&dir, &queries, repeats, filter, walk, &out),
+        } => run(&dir, &queries, repeats, filter, walk, docids, &out),
         Command::Export { dir, out, ordinals } => export(&dir, &out, ordinals.as_deref()),
         Command::Reference {
             dir,

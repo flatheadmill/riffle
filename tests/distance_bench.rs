@@ -48,7 +48,7 @@ fn point(x: f64, y: f64) -> Value {
 }
 
 fn run(index: &Path, manifest: &Path, out: &Path, filter: Option<&str>, success: bool) {
-    run_walk(index, manifest, out, filter, "flood", success);
+    run_walk(index, manifest, out, filter, "flood", None, success);
 }
 
 fn run_walk(
@@ -57,6 +57,7 @@ fn run_walk(
     out: &Path,
     filter: Option<&str>,
     walk: &str,
+    docids: Option<&str>,
     success: bool,
 ) {
     let mut args = vec![
@@ -75,14 +76,26 @@ fn run_walk(
     if let Some(filter) = filter {
         args.extend(["--filter", filter]);
     }
+    if let Some(mode) = docids {
+        args.extend(["--docids", mode]);
+    }
     invoke("distance-bench", &args, success);
 }
 
 fn check_occupied(index: &Path, manifest: &Path, flood: &Path, out: &Path, filter: Option<&str>) {
-    run_walk(index, manifest, out, filter, "occupied", true);
+    for mode in ["ignore", "sidecar"] {
+        let dest = out.with_extension(mode);
+        run_walk(index, manifest, &dest, filter, "occupied", Some(mode), true);
+        compare_occupied(flood, &dest, mode);
+    }
+}
+
+fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
     let expected = read(&flood.join("run.json"));
     let actual = read(&out.join("run.json"));
     assert_eq!(actual["walk"], "occupied");
+    assert_eq!(actual["docids"], mode);
+    assert_eq!(expected["docids"], "ignore");
     assert_eq!(actual["index_meta_sha256"], expected["index_meta_sha256"]);
     assert_eq!(actual["filter"], expected["filter"]);
     for (result, prior) in actual["results"]
