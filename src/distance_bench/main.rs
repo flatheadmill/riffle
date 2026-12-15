@@ -9,10 +9,10 @@ use common::BitSet;
 use riffle::spatial::SpatialFieldReader;
 use riffle::{geometry_set_from_geojson, open_index};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tantivy::query::BitSetDocSet;
 use tantivy::schema::{FieldType, Value as DocumentValue};
-use tantivy::{DocAddress, DocSet, Searcher, TantivyDocument, TERMINATED};
+use tantivy::{DocAddress, DocSet, Searcher, TERMINATED, TantivyDocument};
 use tantivy_spatial::cell_index_reader::CellIndexReader;
 use tantivy_spatial::distance::{Distance, DistancePhaseStats, DistanceStats, DistanceWalk};
 use tantivy_spatial::edge_reader::EdgeReader;
@@ -29,7 +29,7 @@ mod presence;
 mod references;
 #[allow(dead_code)]
 mod support;
-use support::{create_file, file_sha256, sha256, write_json, IngestRecord, Result};
+use support::{IngestRecord, Result, create_file, file_sha256, sha256, write_json};
 
 #[derive(Parser)]
 #[command(about = "Compare Sphere distance walks on an identified corpus")]
@@ -374,6 +374,7 @@ fn phase(stats: &DistancePhaseStats) -> Value {
 
 fn occupied_phase(stats: &DistancePhaseStats) -> Value {
     let mut counters = phase(stats);
+    counters["rejected_positions"] = json!(stats.rejected_positions);
     counters["acceptance"] = json!({
         "hint_tests": stats.hint_tests,
         "hint_accepts": stats.hint_accepts,
@@ -381,6 +382,10 @@ fn occupied_phase(stats: &DistancePhaseStats) -> Value {
         "vertex_accepts": stats.vertex_accepts,
         "edge_tests": stats.edge_tests,
         "edge_accepts": stats.edge_accepts,
+        "interior_tests": stats.interior_tests,
+        "interior_accepts": stats.interior_accepts,
+        "interior_positions": stats.interior_positions,
+        "interior_documents_added": stats.interior_documents_added,
         "accepted_ranges": stats.accepted_ranges,
         "accepted_range_levels": stats.accepted_range_levels,
         "accepted_leaves": stats.accepted_leaves,
@@ -468,6 +473,7 @@ fn search(
             diagnostics.push(json!({
                 "segment_id": segment.id,
                 "docids_bytes": spatial.doc_ids_bytes().len(),
+                "cell_count": cells.cell_count(),
                 "containment": phase(&stats.containment),
                 "covering": phase(&stats.covering),
                 "flood": (walk == Walk::Flood).then(|| phase(&stats.flood)),
@@ -610,7 +616,7 @@ fn run(
             "occupied_walk": (walk == Walk::Occupied).then(|| json!({
                 "range_acceptance": true,
                 "initial_containment": "complete mapped members, existing origin rule",
-                "counter_scope": "incremental after containment and covering",
+                "counter_scope": "interior and boundary after reverse containment",
             })),
             "peak_preparation_bytes": null,
             "complete_values_decoded": null,

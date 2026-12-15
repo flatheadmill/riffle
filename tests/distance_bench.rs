@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tantivy::schema::Term;
 
@@ -124,7 +124,9 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
         );
         let mut added = 0;
         for segment in result["diagnostic_replay"]["segments"].as_array().unwrap() {
-            for phase in ["containment", "covering", "occupied"] {
+            assert_eq!(segment["covering"]["range_lookups"], 0);
+            assert_eq!(segment["covering"]["documents_added"], 0);
+            for phase in ["containment", "occupied"] {
                 added += segment[phase]["documents_added"].as_u64().unwrap();
             }
             assert!(segment["flood"].is_null());
@@ -134,8 +136,21 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
             let ranges = count("accepted_ranges");
             assert_eq!(
                 ranges,
-                count("hint_accepts") + count("vertex_accepts") + count("edge_accepts")
+                count("hint_accepts")
+                    + count("vertex_accepts")
+                    + count("edge_accepts")
+                    + count("interior_accepts")
             );
+            assert_eq!(
+                count("accepted_positions")
+                    + occupied["rejected_positions"].as_u64().unwrap()
+                    + occupied["all_seen_leaves"].as_u64().unwrap()
+                    + occupied["stored_cells_opened"].as_u64().unwrap(),
+                segment["cell_count"].as_u64().unwrap()
+            );
+            assert!(count("interior_accepts") <= count("interior_tests"));
+            assert!(count("interior_positions") <= count("accepted_positions"));
+            assert!(count("interior_documents_added") <= count("bulk_documents_added"));
             assert_eq!(
                 count("bulk_shape_refs") + count("bulk_sidecar_refs"),
                 count("bulk_seen_skips")
@@ -413,11 +428,13 @@ fn test_distance_bench_lifecycle() {
                 > threshold
         );
     }
-    assert!(direct_report["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|q| q["origin_true_members"] == 0));
+    assert!(
+        direct_report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|q| q["origin_true_members"] == 0)
+    );
 
     let reference_selection = root.join("reference-selection.json");
     write(&reference_selection, &json!([1, 6, 13]));
@@ -486,12 +503,14 @@ fn test_distance_bench_lifecycle() {
             assert!(row["vertices"].as_u64().unwrap() > 0);
             assert!(row["edges"].as_u64().unwrap() > 0);
             assert_eq!(row["origin_true_members"], 0);
-            assert!([
-                "edge_minimum",
-                "query_vertex_in_candidate",
-                "candidate_vertex_in_query"
-            ]
-            .contains(&row["route"].as_str().unwrap()));
+            assert!(
+                [
+                    "edge_minimum",
+                    "query_vertex_in_candidate",
+                    "candidate_vertex_in_query"
+                ]
+                .contains(&row["route"].as_str().unwrap())
+            );
         }
         assert_eq!(rows[2]["kind"], "no_geometry");
         assert!(rows[2]["value_head"].is_null());
@@ -1113,9 +1132,11 @@ fn test_origin_export_uses_whole_cells_and_checks_restrictions() {
         distribution["unlisted_nonempty_members"]["sha256"],
         hash(&references.join("unlisted-nonempty-members.jsonl"))
     );
-    assert!(fs::read(references.join("unlisted-nonempty-members.jsonl"))
-        .unwrap()
-        .is_empty());
+    assert!(
+        fs::read(references.join("unlisted-nonempty-members.jsonl"))
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         distribution["member_rows"]["sha256"],
         hash(&references.join("members.jsonl"))
@@ -1237,9 +1258,11 @@ fn test_origin_export_uses_whole_cells_and_checks_restrictions() {
         ],
         true,
     );
-    assert!(json_lines(&identity.join("origins.jsonl"))
-        .iter()
-        .all(|row| row["classification"] == "source_disjoint"));
+    assert!(
+        json_lines(&identity.join("origins.jsonl"))
+            .iter()
+            .all(|row| row["classification"] == "source_disjoint")
+    );
 
     let invalid = root.join("invalid");
     let result = invoke(
