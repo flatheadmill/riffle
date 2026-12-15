@@ -346,6 +346,7 @@ fn phase(stats: &DistancePhaseStats) -> Value {
         "settled_document_skips": stats.settled_document_skips,
         "filtered_skips": stats.filtered_skips,
         "edge_pairs": stats.edge_pairs,
+        "edge_bound_skips": stats.edge_bound_skips,
         "component_crossing_edges": (stats.complete_member_contains_tests == 0).then_some(stats.containment_edges),
         "complete_member_contains_tests": stats.complete_member_contains_tests,
         "point_lookups": stats.point_lookups,
