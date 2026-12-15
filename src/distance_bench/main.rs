@@ -27,6 +27,7 @@ mod listing;
 mod origins;
 mod presence;
 mod references;
+mod segments;
 #[allow(dead_code)]
 mod support;
 use support::{IngestRecord, Result, create_file, file_sha256, sha256, write_json};
@@ -40,6 +41,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Measure Occupied distance across segments with a fixed executor.
+    Segments(segments::Args),
     /// Check edge presence and listed edge-index validity over fresh and merged indexes.
     EdgePresence {
         #[arg(long)]
@@ -1059,6 +1062,7 @@ fn reference(
 
 fn main() -> Result<()> {
     match Args::parse().command {
+        Command::Segments(args) => segments::run(args),
         Command::EdgePresence {
             fresh,
             merged,

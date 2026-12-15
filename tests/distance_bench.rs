@@ -82,6 +82,64 @@ fn run_walk(
     invoke("distance-bench", &args, success);
 }
 
+fn check_segments(index: &Path, manifest: &Path, reference: &Path, filter: &str) {
+    let prior = read(&reference.join("run.json"));
+    let merged = prior["segments"].as_array().unwrap().len() == 1;
+    for (path, clients) in [("direct", 1), ("searcher", 2)] {
+        for workers in [1, 2] {
+            let out = reference.join(format!("{path}-{workers}"));
+            invoke(
+                "distance-bench",
+                &[
+                    "segments",
+                    "--dir",
+                    index.to_str().unwrap(),
+                    "--queries",
+                    manifest.to_str().unwrap(),
+                    "--path",
+                    path,
+                    "--workers",
+                    &workers.to_string(),
+                    "--clients",
+                    &clients.to_string(),
+                    "--filter",
+                    filter,
+                    "--repeats",
+                    "2",
+                    "--out",
+                    out.to_str().unwrap(),
+                ],
+                true,
+            );
+            let run = read(&out.join("run.json"));
+            assert_eq!(run["segments"], prior["segments"]);
+            assert_eq!(run["path"], path);
+            assert_eq!(run["workers"], workers);
+            assert_eq!(
+                run["pool_threads"],
+                if merged || workers == 1 { 0 } else { 2 }
+            );
+            assert_eq!(run["results"].as_array().unwrap().len(), 3);
+            for row in run["results"].as_array().unwrap() {
+                let file = row["result_file"].as_str().unwrap();
+                assert_eq!(hash(&out.join(file)), hash(&reference.join(file)));
+                let measurement = &row["measurement"];
+                let batches = measurement["clients"].as_array().unwrap();
+                assert_eq!(batches.len(), clients);
+                assert!(measurement["requests_per_second"].as_f64().unwrap() > 0.0);
+                for batch in batches {
+                    let requests = batch["requests"].as_array().unwrap();
+                    assert_eq!(requests.len(), 2);
+                    for request in requests {
+                        assert_eq!(request["map_ns"].is_number(), path == "direct");
+                        assert!(request["latency_ns"].as_u64().unwrap() > 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn check_occupied(index: &Path, manifest: &Path, flood: &Path, out: &Path, filter: Option<&str>) {
     for mode in ["ignore", "sidecar"] {
         let dest = out.with_extension(mode);
@@ -358,6 +416,7 @@ fn test_distance_bench_lifecycle() {
         &root.join("fresh-occupied"),
         None,
     );
+    check_segments(&index, &manifest, &fresh, "none");
     let report = read(&fresh.join("run.json"));
     assert_eq!(report["filter"], "none");
     assert_eq!(report["index_meta_sha256"], original_meta);
@@ -892,6 +951,7 @@ fn test_distance_bench_lifecycle() {
         read(&deleted.join("box.ids.json")),
         json!([1, 8, 9, 10, 11, 12, 14])
     );
+    check_segments(&index, &manifest, &deleted, "none");
     let deleted_report = read(&deleted.join("run.json"));
     assert_eq!(
         deleted_report["results"][0]["repetitions"][0]["deleted_hits_removed"],
@@ -906,6 +966,7 @@ fn test_distance_bench_lifecycle() {
         &root.join("live-occupied"),
         Some("live"),
     );
+    check_segments(&index, &manifest, &filtered, "live");
     let filtered_report = read(&filtered.join("run.json"));
     assert_eq!(filtered_report["filter"], "live");
     assert_eq!(
