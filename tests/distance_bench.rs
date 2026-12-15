@@ -198,9 +198,10 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
                     occupied[total].as_u64().unwrap()
                 );
             }
+            assert_eq!(work("range_lookups"), 6 + 3 * work("range_splits"));
             assert_eq!(
-                occupied["range_lookups"].as_u64().unwrap(),
-                6 + 4 * occupied["range_splits"].as_u64().unwrap()
+                work("queue_pops") + work("empty_lookups"),
+                6 + 4 * work("range_splits")
             );
             if segment["containment"]["complete_member_contains_tests"]
                 .as_u64()
