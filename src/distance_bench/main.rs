@@ -22,6 +22,7 @@ use tantivy_spatial::region_coverer::CovererOptions;
 use tantivy_spatial::s1chord_angle::S1ChordAngle;
 use tantivy_spatial::sphere::Sphere;
 
+mod blocks;
 mod direct;
 mod listing;
 mod origins;
@@ -30,6 +31,7 @@ mod references;
 mod segments;
 #[allow(dead_code)]
 mod support;
+use blocks::{BlockCache, IndexedField};
 use support::{IngestRecord, Result, create_file, file_sha256, sha256, write_json};
 
 #[derive(Parser)]
@@ -106,6 +108,9 @@ enum Command {
         /// Open the optional document id file, or ignore it even when present.
         #[arg(long, value_enum, default_value_t = DocIds::Ignore)]
         docids: DocIds,
+        /// Build distinct document lists for the occupied sidecar walk.
+        #[arg(long)]
+        blocks: bool,
         #[arg(long, default_value_t = 5)]
         repeats: usize,
         #[arg(long)]
@@ -279,7 +284,7 @@ fn load_queries(path: &Path) -> Result<(Vec<LoadedQuery>, String)> {
 
 struct Segment {
     id: String,
-    spatial: Option<SpatialFieldReader>,
+    spatial: Option<IndexedField>,
     source_lines: Vec<u64>,
     live: BitSet,
     max_doc: u32,
@@ -319,7 +324,7 @@ fn load_segments(searcher: &Searcher, ingest: &IngestRecord) -> Result<Vec<Segme
         }
         result.push(Segment {
             id: reader.segment_id().uuid_string(),
-            spatial: SpatialFieldReader::open(reader, field)?,
+            spatial: IndexedField::open(reader, field)?,
             source_lines,
             live,
             max_doc: reader.max_doc(),
@@ -399,6 +404,8 @@ fn occupied_phase(stats: &DistancePhaseStats) -> Value {
         "accepted_leaves": stats.accepted_leaves,
         "accepted_positions": stats.accepted_positions,
         "bulk_sidecar_refs": stats.bulk_sidecar_refs,
+        "bulk_list_refs": stats.bulk_list_refs,
+        "bulk_replaced_refs": stats.bulk_replaced_refs,
         "bulk_cells_decoded": stats.bulk_cells_decoded,
         "bulk_shape_refs": stats.bulk_shape_refs,
         "bulk_seen_skips": stats.bulk_seen_skips,
@@ -416,6 +423,7 @@ fn search(
     filter: Filter,
     walk: Walk,
     docids: DocIds,
+    cache: &BlockCache,
 ) -> Result<(Vec<u64>, Value)> {
     let mut ids = Vec::new();
     let mut search_ns = 0;
@@ -431,11 +439,8 @@ fn search(
         let cells = match docids {
             DocIds::Ignore => CellIndexReader::open(spatial.cells_bytes())?,
             DocIds::Sidecar => {
-                let reader = CellIndexReader::open_with_doc_ids(
-                    spatial.cells_bytes(),
-                    spatial.doc_ids_bytes(),
-                )?;
-                if reader.cell_count() != 0 && reader.doc_ids_data.is_empty() {
+                let reader = cache.reader(spatial)?;
+                if reader.cell_count() != 0 && !reader.has_doc_ids() {
                     return Err(format!("missing .docids for segment {}", segment.id).into());
                 }
                 reader
@@ -560,8 +565,12 @@ fn run(
     filter: Filter,
     walk: Walk,
     docids: DocIds,
+    blocks: bool,
     out: &Path,
 ) -> Result<()> {
+    if blocks && (walk != Walk::Occupied || !matches!(docids, DocIds::Sidecar)) {
+        return Err("blocks require the occupied walk and document sidecar".into());
+    }
     if repeats == 0 {
         return Err("repeats must be positive".into());
     }
@@ -573,6 +582,7 @@ fn run(
     let reader = index.reader()?;
     let searcher = reader.searcher();
     let index_open_ns = started.elapsed().as_nanos();
+    let (cache, block_report) = BlockCache::prepare(&searcher, blocks)?;
     let started = Instant::now();
     let segments = load_segments(&searcher, &ingest)?;
     let segment_setup_ns = started.elapsed().as_nanos();
@@ -590,10 +600,11 @@ fn run(
             },
         );
         let preparation_ns = started.elapsed().as_nanos();
-        let (expected, warmup) = search(&query, &segments, false, filter, walk, docids)?;
+        let (expected, warmup) = search(&query, &segments, false, filter, walk, docids, &cache)?;
         let mut repetitions = Vec::new();
         for _ in 0..repeats {
-            let (actual, measurement) = search(&query, &segments, false, filter, walk, docids)?;
+            let (actual, measurement) =
+                search(&query, &segments, false, filter, walk, docids, &cache)?;
             if actual != expected
                 || measurement["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
             {
@@ -601,7 +612,8 @@ fn run(
             }
             repetitions.push(measurement);
         }
-        let (diagnostic_ids, diagnostic) = search(&query, &segments, true, filter, walk, docids)?;
+        let (diagnostic_ids, diagnostic) =
+            search(&query, &segments, true, filter, walk, docids, &cache)?;
         if diagnostic_ids != expected
             || diagnostic["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
         {
@@ -643,6 +655,7 @@ fn run(
             "cache": "one warmup per query, repeated search on mapped segments",
             "timing": "patched ordinary search, summed per segment; diagnostic clocks are a separate replay",
             "docids": docids.name(),
+            "blocks": block_report,
             "argv": std::env::args().collect::<Vec<_>>(),
             "executable": executable_record()?,
             "index_path": fs::canonicalize(dir)?,
@@ -1095,9 +1108,10 @@ fn main() -> Result<()> {
             walk,
             filter,
             docids,
+            blocks,
             repeats,
             out,
-        } => run(&dir, &queries, repeats, filter, walk, docids, &out),
+        } => run(&dir, &queries, repeats, filter, walk, docids, blocks, &out),
         Command::Export { dir, out, ordinals } => export(&dir, &out, ordinals.as_deref()),
         Command::Reference {
             dir,

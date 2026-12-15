@@ -76,8 +76,10 @@ fn run_walk(
     if let Some(filter) = filter {
         args.extend(["--filter", filter]);
     }
-    if let Some(mode) = docids {
-        args.extend(["--docids", mode]);
+    match docids {
+        Some("blocks") => args.extend(["--docids", "sidecar", "--blocks"]),
+        Some(mode) => args.extend(["--docids", mode]),
+        None => {}
     }
     invoke("distance-bench", &args, success);
 }
@@ -141,10 +143,18 @@ fn check_segments(index: &Path, manifest: &Path, reference: &Path, filter: &str)
 }
 
 fn check_occupied(index: &Path, manifest: &Path, flood: &Path, out: &Path, filter: Option<&str>) {
-    for mode in ["ignore", "sidecar"] {
+    for mode in ["ignore", "sidecar", "blocks"] {
         let dest = out.with_extension(mode);
         run_walk(index, manifest, &dest, filter, "occupied", Some(mode), true);
-        compare_occupied(flood, &dest, mode);
+        let report = read(&dest.join("run.json"));
+        if mode == "blocks" {
+            assert!(report["blocks"]["fields"].as_u64().unwrap() > 0);
+            assert!(report["blocks"]["list_bytes"].as_u64().unwrap() > 0);
+            compare_occupied(flood, &dest, "sidecar");
+        } else {
+            assert!(report["blocks"].is_null());
+            compare_occupied(flood, &dest, mode);
+        }
     }
 }
 
@@ -219,7 +229,7 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
             assert!(count("interior_positions") <= count("accepted_positions"));
             assert!(count("interior_documents_added") <= count("bulk_documents_added"));
             assert_eq!(
-                count("bulk_shape_refs") + count("bulk_sidecar_refs"),
+                count("bulk_shape_refs") + count("bulk_sidecar_refs") + count("bulk_list_refs"),
                 count("bulk_seen_skips")
                     + count("bulk_filtered_skips")
                     + count("bulk_repeat_skips")

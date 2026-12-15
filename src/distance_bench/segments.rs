@@ -22,6 +22,9 @@ pub(super) struct Args {
     out: PathBuf,
     #[arg(long, value_enum)]
     path: Execution,
+    /// Share distinct document lists across requests.
+    #[arg(long)]
+    blocks: bool,
     /// One runs on the caller. Other values select a shared pool.
     #[arg(long)]
     workers: NonZeroUsize,
@@ -43,15 +46,16 @@ enum Execution {
 
 fn local_hits(
     distance: &Distance<Sphere>,
-    spatial: Option<&SpatialFieldReader>,
+    spatial: Option<&IndexedField>,
+    cache: &BlockCache,
     max_doc: u32,
     live: Option<&BitSet>,
 ) -> tantivy::Result<BitSet> {
     let Some(spatial) = spatial else {
         return Ok(BitSet::with_max_value(max_doc));
     };
-    let cells = CellIndexReader::open_with_doc_ids(spatial.cells_bytes(), spatial.doc_ids_bytes())?;
-    if cells.cell_count() != 0 && cells.doc_ids_data.is_empty() {
+    let cells = cache.reader(spatial)?;
+    if cells.cell_count() != 0 && !cells.has_doc_ids() {
         return Err(TantivyError::InvalidArgument("missing .docids".into()));
     }
     let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
@@ -67,6 +71,7 @@ struct Response {
 fn direct(
     distance: &Distance<Sphere>,
     segments: &[Segment],
+    cache: &BlockCache,
     filter: Filter,
     executor: &Executor,
 ) -> tantivy::Result<Response> {
@@ -74,7 +79,13 @@ fn direct(
     let hits = executor.map(
         |segment: &Segment| {
             let live = matches!(filter, Filter::Live).then_some(&segment.live);
-            local_hits(distance, segment.spatial.as_ref(), segment.max_doc, live)
+            local_hits(
+                distance,
+                segment.spatial.as_ref(),
+                cache,
+                segment.max_doc,
+                live,
+            )
         },
         segments.iter(),
     )?;
@@ -102,6 +113,7 @@ fn direct(
 #[derive(Clone)]
 struct Occupied {
     field: Field,
+    cache: Arc<BlockCache>,
     set: GeometrySet<Sphere>,
     radians: f64,
     filter: Filter,
@@ -128,6 +140,7 @@ impl Query for Occupied {
     fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         Ok(Box::new(Prepared {
             field: self.field,
+            cache: self.cache.clone(),
             distance: self.prepare(),
             filter: self.filter,
         }))
@@ -136,13 +149,14 @@ impl Query for Occupied {
 
 struct Prepared {
     field: Field,
+    cache: Arc<BlockCache>,
     distance: Distance<Sphere>,
     filter: Filter,
 }
 
 impl Weight for Prepared {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let spatial = SpatialFieldReader::open(reader, self.field)?;
+        let spatial = IndexedField::open(reader, self.field)?;
         let live = matches!(self.filter, Filter::Live).then(|| {
             let mut bits = BitSet::with_max_value(reader.max_doc());
             for doc in reader.doc_ids_alive() {
@@ -153,6 +167,7 @@ impl Weight for Prepared {
         let hits = local_hits(
             &self.distance,
             spatial.as_ref(),
+            &self.cache,
             reader.max_doc(),
             live.as_ref(),
         )?;
@@ -320,6 +335,8 @@ pub(super) fn run(args: Args) -> Result<()> {
     let index = open_index(&args.dir)?;
     let reader = index.reader()?;
     let searcher = reader.searcher();
+    let (cache, block_report) = BlockCache::prepare(&searcher, args.blocks)?;
+    let cache = Arc::new(cache);
     let lines = SourceLines(load_segments(&searcher, &ingest)?.into());
     let workers = if lines.0.len() <= 1 {
         1
@@ -343,6 +360,7 @@ pub(super) fn run(args: Args) -> Result<()> {
     for loaded in queries {
         let query = Occupied {
             field: searcher.schema().get_field("geometry")?,
+            cache: cache.clone(),
             set: loaded.set,
             radians: loaded.radians,
             filter: args.filter,
@@ -355,10 +373,11 @@ pub(super) fn run(args: Args) -> Result<()> {
             args.filter,
             Walk::Occupied,
             DocIds::Sidecar,
+            &BlockCache::default(),
         )?;
         let (ids, measurement) =
             measure(clients, args.repeats.get(), &expected, || match args.path {
-                Execution::Direct => direct(&distance, &lines.0, args.filter, &executor),
+                Execution::Direct => direct(&distance, &lines.0, &cache, args.filter, &executor),
                 Execution::Searcher => hosted(&query, &searcher, &lines, &executor),
             })?;
         let file = format!("{}.ids.json", loaded.name);
@@ -381,6 +400,7 @@ pub(super) fn run(args: Args) -> Result<()> {
             "path": match args.path { Execution::Direct => "direct", Execution::Searcher => "searcher" },
             "walk": "occupied",
             "docids": "sidecar",
+            "blocks": block_report,
             "filter": args.filter.name(),
             "workers": args.workers.get(),
             "executor": if workers == 1 { "caller" } else { "pool" },

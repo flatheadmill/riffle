@@ -146,15 +146,15 @@ fn open_cells<'a>(
     cells: &'a [u8],
     doc_ids: &'a [u8],
     sidecar: bool,
-) -> Result<CellIndexReader<'a>> {
+) -> Result<(CellIndexReader<'a>, bool)> {
     if sidecar && doc_ids.is_empty() {
         return Err("requested cell doc-id sidecar is absent".into());
     }
-    Ok(if sidecar {
-        CellIndexReader::open_with_doc_ids(cells, doc_ids)
-    } else {
-        CellIndexReader::open(cells)
-    }?)
+    let selected = if sidecar { doc_ids } else { &[] };
+    Ok((
+        CellIndexReader::open_with_doc_ids(cells, selected)?,
+        !selected.is_empty(),
+    ))
 }
 
 #[cfg(test)]
@@ -188,7 +188,8 @@ fn direct<S: Surface + Clone>(
     let spatial = SpatialFieldReader::open(segment, schema.get_field("geometry")?)?
         .ok_or("spatial field is absent after ingestion")?;
     let available = !spatial.doc_ids_bytes().is_empty();
-    let cells = open_cells(spatial.cells_bytes(), spatial.doc_ids_bytes(), case.sidecar)?;
+    let (cells, sidecar_used) =
+        open_cells(spatial.cells_bytes(), spatial.doc_ids_bytes(), case.sidecar)?;
     let mut mask = BitSet::with_max_value(segment.max_doc());
     let mut selected_ids = Vec::new();
     for entry in &ids {
@@ -237,7 +238,7 @@ fn direct<S: Surface + Clone>(
         selected_ids,
         sidecar_requested: case.sidecar,
         sidecar_available: available,
-        sidecar_used: !cells.doc_ids_data.is_empty(),
+        sidecar_used,
         cell_count: cells.cell_count(),
         clipper: ClipperSettings {
             max_edges_per_cell: options.max_edges_per_cell,
