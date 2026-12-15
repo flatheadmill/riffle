@@ -374,6 +374,10 @@ fn phase(stats: &DistancePhaseStats) -> Value {
 
 fn occupied_phase(stats: &DistancePhaseStats) -> Value {
     let mut counters = phase(stats);
+    counters["precheck_sidecar_refs"] = json!(stats.precheck_sidecar_refs);
+    counters["precheck_short_circuits"] = json!(stats.precheck_short_circuits);
+    counters["sidecar_settled_leaves"] = json!(stats.sidecar_settled_leaves);
+    counters["leaf_decodes"] = json!(stats.leaf_decodes);
     counters["rejected_positions"] = json!(stats.rejected_positions);
     counters["acceptance"] = json!({
         "hint_tests": stats.hint_tests,

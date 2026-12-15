@@ -141,11 +141,20 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
                     + count("edge_accepts")
                     + count("interior_accepts")
             );
+            let work = |key: &str| occupied[key].as_u64().unwrap();
+            let skips = work("all_seen_leaves") + work("sidecar_settled_leaves");
+            assert_eq!(
+                work("leaf_prechecks"),
+                skips
+                    + work("rejected_leaves")
+                    + count("accepted_leaves")
+                    + work("stored_cells_opened")
+            );
             assert_eq!(
                 count("accepted_positions")
-                    + occupied["rejected_positions"].as_u64().unwrap()
-                    + occupied["all_seen_leaves"].as_u64().unwrap()
-                    + occupied["stored_cells_opened"].as_u64().unwrap(),
+                    + work("rejected_positions")
+                    + skips
+                    + work("stored_cells_opened"),
                 segment["cell_count"].as_u64().unwrap()
             );
             assert!(count("interior_accepts") <= count("interior_tests"));
@@ -159,12 +168,22 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
                     + count("bulk_documents_added")
             );
             if mode == "ignore" {
+                assert_eq!(work("sidecar_settled_leaves"), 0);
+                assert_eq!(work("precheck_sidecar_refs"), 0);
+                assert_eq!(work("leaf_decodes"), work("leaf_prechecks"));
                 assert_eq!(count("bulk_sidecar_refs"), 0);
                 assert_eq!(
                     count("bulk_cells_decoded"),
                     count("accepted_positions") - count("accepted_leaves")
                 );
             } else {
+                assert_eq!(work("all_seen_leaves"), 0);
+                assert_eq!(work("leaf_decodes"), work("stored_cells_opened"));
+                assert_eq!(
+                    work("leaf_prechecks"),
+                    skips + work("precheck_short_circuits")
+                );
+                assert!(work("precheck_sidecar_refs") >= work("leaf_prechecks"));
                 assert_eq!(count("bulk_shape_refs"), 0);
                 assert_eq!(count("bulk_cells_decoded"), 0);
             }
