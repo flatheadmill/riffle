@@ -9,10 +9,10 @@ use common::BitSet;
 use riffle::spatial::SpatialFieldReader;
 use riffle::{geometry_set_from_geojson, open_index};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tantivy::query::BitSetDocSet;
 use tantivy::schema::{FieldType, Value as DocumentValue};
-use tantivy::{DocAddress, DocSet, Searcher, TERMINATED, TantivyDocument};
+use tantivy::{DocAddress, DocSet, Searcher, TantivyDocument, TERMINATED};
 use tantivy_spatial::cell_index_reader::CellIndexReader;
 use tantivy_spatial::distance::{Distance, DistancePhaseStats, DistanceStats, DistanceWalk};
 use tantivy_spatial::edge_reader::EdgeReader;
@@ -32,7 +32,7 @@ mod segments;
 #[allow(dead_code)]
 mod support;
 use blocks::{BlockCache, IndexedField};
-use support::{IngestRecord, Result, create_file, file_sha256, sha256, write_json};
+use support::{create_file, file_sha256, sha256, write_json, IngestRecord, Result};
 
 #[derive(Parser)]
 #[command(about = "Compare Sphere distance walks on an identified corpus")]

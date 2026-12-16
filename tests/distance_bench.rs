@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tantivy::schema::Term;
 
@@ -517,13 +517,11 @@ fn test_distance_bench_lifecycle() {
                 > threshold
         );
     }
-    assert!(
-        direct_report["results"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|q| q["origin_true_members"] == 0)
-    );
+    assert!(direct_report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|q| q["origin_true_members"] == 0));
 
     let reference_selection = root.join("reference-selection.json");
     write(&reference_selection, &json!([1, 6, 13]));
@@ -592,14 +590,12 @@ fn test_distance_bench_lifecycle() {
             assert!(row["vertices"].as_u64().unwrap() > 0);
             assert!(row["edges"].as_u64().unwrap() > 0);
             assert_eq!(row["origin_true_members"], 0);
-            assert!(
-                [
-                    "edge_minimum",
-                    "query_vertex_in_candidate",
-                    "candidate_vertex_in_query"
-                ]
-                .contains(&row["route"].as_str().unwrap())
-            );
+            assert!([
+                "edge_minimum",
+                "query_vertex_in_candidate",
+                "candidate_vertex_in_query"
+            ]
+            .contains(&row["route"].as_str().unwrap()));
         }
         assert_eq!(rows[2]["kind"], "no_geometry");
         assert!(rows[2]["value_head"].is_null());
@@ -1223,11 +1219,9 @@ fn test_origin_export_uses_whole_cells_and_checks_restrictions() {
         distribution["unlisted_nonempty_members"]["sha256"],
         hash(&references.join("unlisted-nonempty-members.jsonl"))
     );
-    assert!(
-        fs::read(references.join("unlisted-nonempty-members.jsonl"))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(fs::read(references.join("unlisted-nonempty-members.jsonl"))
+        .unwrap()
+        .is_empty());
     assert_eq!(
         distribution["member_rows"]["sha256"],
         hash(&references.join("members.jsonl"))
@@ -1349,11 +1343,9 @@ fn test_origin_export_uses_whole_cells_and_checks_restrictions() {
         ],
         true,
     );
-    assert!(
-        json_lines(&identity.join("origins.jsonl"))
-            .iter()
-            .all(|row| row["classification"] == "source_disjoint")
-    );
+    assert!(json_lines(&identity.join("origins.jsonl"))
+        .iter()
+        .all(|row| row["classification"] == "source_disjoint"));
 
     let invalid = root.join("invalid");
     let result = invoke(
