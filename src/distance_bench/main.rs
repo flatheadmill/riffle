@@ -24,6 +24,7 @@ use tantivy_spatial::sphere::Sphere;
 
 mod blocks;
 mod direct;
+mod interiors;
 mod listing;
 mod origins;
 mod presence;
@@ -45,6 +46,15 @@ struct Args {
 enum Command {
     /// Measure Occupied distance across segments with a fixed executor.
     Segments(segments::Args),
+    /// Check every edge-free listing against the complete stored polygon.
+    Interiors {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "1")]
+        threads: std::num::NonZeroU8,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Check edge presence and listed edge-index validity over fresh and merged indexes.
     EdgePresence {
         #[arg(long)]
@@ -1076,6 +1086,9 @@ fn reference(
 fn main() -> Result<()> {
     match Args::parse().command {
         Command::Segments(args) => segments::run(args),
+        Command::Interiors { dir, threads, out } => {
+            interiors::run(&dir, usize::from(threads.get()), &out)
+        }
         Command::EdgePresence {
             fresh,
             merged,
