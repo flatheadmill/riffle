@@ -99,12 +99,10 @@ fn test_literal_queries_after_delete_merge_and_reopen() -> tantivy::Result<()> {
                 vec![[0.5, 0.5]],
                 SpatialPredicate::DistanceWithin(radius),
             );
-            // Preserve the existing kernel behavior: Sphere excludes the coincident
-            // point at nonpositive distance, while Plane includes it.
-            let expected = if surface == "plane" { 2 } else { 1 };
+            // The polygon and the coincident point both intersect the query.
             assert_eq!(
                 searcher.search(&distance, &Count)?,
-                expected,
+                2,
                 "{surface}: {radius}"
             );
         }
