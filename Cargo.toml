@@ -43,6 +43,10 @@ path = "src/executor.rs"
 name = "stats"
 path = "src/stats.rs"
 
+[[bin]]
+name = "named-places"
+path = "src/named_places.rs"
+
 [[test]]
 name = "predicate"
 path = "tests/predicate.rs"
