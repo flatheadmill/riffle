@@ -18,11 +18,13 @@ pub struct Fields {
     pub canonical: Field,
     pub folded: Field,
     pub stored: Field,
+    pub identity: Field,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
     pub address: DocAddress,
+    pub source_id: String,
     pub name: String,
     pub edit_distance: usize,
     pub extra_tokens: usize,
@@ -162,44 +164,72 @@ pub fn search(
         clauses.push(filter);
     }
     let query = BooleanQuery::intersection(clauses);
+    let addresses = bounded_matches(searcher, &query, max_candidates)?;
+    let candidates = addresses.len();
+    let mut hits = Vec::with_capacity(candidates);
+    for address in addresses {
+        use tantivy::schema::Value;
+        let doc: tantivy::TantivyDocument = searcher.doc(address)?;
+        let source_id = stored_text(&doc, fields.identity).ok_or_else(|| {
+            tantivy::TantivyError::InvalidArgument("missing stored source identity".into())
+        })?;
+        // Postings can combine tokens from different aliases. Require a
+        // single stored value and analyzer to witness the entire query.
+        let mut best = None;
+        for label in doc.get_all(fields.stored) {
+            let name = label.as_str().ok_or_else(|| {
+                tantivy::TantivyError::InvalidArgument("invalid stored label".into())
+            })?;
+            for (tokenizer, tokens, is_folded) in [
+                (NAME_TOKENIZER, &canonical, false),
+                (FOLDED_NAME_TOKENIZER, &folded, true),
+            ] {
+                let candidate = analyze(index, tokenizer, name)?;
+                if let Some(edit_distance) = token_cost(tokens, &candidate) {
+                    let hit = Hit {
+                        address,
+                        source_id: source_id.clone(),
+                        name: name.to_owned(),
+                        edit_distance,
+                        extra_tokens: candidate.len().saturating_sub(tokens.len()),
+                        folded: is_folded,
+                    };
+                    if best
+                        .as_ref()
+                        .is_none_or(|old| compare_hits(&hit, old).is_lt())
+                    {
+                        best = Some(hit);
+                    }
+                }
+            }
+        }
+        hits.extend(best);
+    }
+
+    hits.sort_by(compare_hits);
+    hits.truncate(limit);
+    Ok(SearchResult { candidates, hits })
+}
+
+/// Collect every candidate or fail before fetching stored documents.
+pub fn bounded_matches(
+    searcher: &Searcher,
+    query: &dyn Query,
+    max_candidates: usize,
+) -> tantivy::Result<Vec<DocAddress>> {
     let candidates = searcher.search(
-        &query,
+        query,
         &BoundedDocCollector {
             max_docs: max_candidates,
         },
     )?;
     if candidates.count > max_candidates {
         return Err(tantivy::TantivyError::InvalidArgument(format!(
-            "fuzzy name query has {} candidates; refine it or raise the explicit {max_candidates}-candidate bound",
+            "query has {} candidates; refine it or raise the explicit {max_candidates}-candidate bound",
             candidates.count,
         )));
     }
-
-    let mut hits = Vec::with_capacity(candidates.addresses.len());
-    for address in candidates.addresses {
-        let doc: tantivy::TantivyDocument = searcher.doc(address)?;
-        let name = stored_text(&doc, fields.stored).unwrap_or_default();
-        let candidate_canonical = analyze(index, NAME_TOKENIZER, &name)?;
-        let candidate_folded = analyze(index, FOLDED_NAME_TOKENIZER, &name)?;
-        let canonical_cost = token_cost(&canonical, &candidate_canonical);
-        let folded_cost = token_cost(&folded, &candidate_folded);
-        let folded_match =
-            !tokens_fit(&canonical, &candidate_canonical) && tokens_fit(&folded, &candidate_folded);
-        hits.push(Hit {
-            address,
-            name,
-            edit_distance: canonical_cost.min(folded_cost),
-            extra_tokens: candidate_canonical.len().saturating_sub(canonical.len()),
-            folded: folded_match,
-        });
-    }
-
-    hits.sort_by(compare_hits);
-    hits.truncate(limit);
-    Ok(SearchResult {
-        candidates: candidates.count,
-        hits,
-    })
+    Ok(candidates.addresses)
 }
 
 fn name_query(fields: Fields, canonical: &[String], folded: &[String]) -> Box<dyn Query> {
@@ -248,24 +278,15 @@ fn stored_text(doc: &tantivy::TantivyDocument, field: Field) -> Option<String> {
         .map(str::to_string)
 }
 
-fn tokens_fit(query: &[String], candidate: &[String]) -> bool {
-    query.iter().all(|query_token| {
-        let allowed = adaptive_distance(query_token) as usize;
-        candidate
-            .iter()
-            .any(|candidate_token| damerau_osa(query_token, candidate_token) <= allowed)
-    })
-}
-
-fn token_cost(query: &[String], candidate: &[String]) -> usize {
+fn token_cost(query: &[String], candidate: &[String]) -> Option<usize> {
     query
         .iter()
-        .map(|query_token| {
+        .map(|token| {
             candidate
                 .iter()
-                .map(|candidate_token| damerau_osa(query_token, candidate_token))
+                .map(|other| damerau_osa(token, other))
                 .min()
-                .unwrap_or(query_token.chars().count())
+                .filter(|cost| *cost <= adaptive_distance(token) as usize)
         })
         .sum()
 }
@@ -277,7 +298,7 @@ fn compare_hits(left: &Hit, right: &Hit) -> Ordering {
         .then_with(|| left.extra_tokens.cmp(&right.extra_tokens))
         .then_with(|| left.name.chars().count().cmp(&right.name.chars().count()))
         .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
-        .then_with(|| left.address.cmp(&right.address))
+        .then_with(|| left.source_id.cmp(&right.source_id))
 }
 
 fn damerau_osa(left: &str, right: &str) -> usize {
@@ -336,6 +357,7 @@ mod tests {
             canonical,
             folded,
             stored,
+            identity: stored,
         };
         let mut writer: IndexWriter = index.writer(15_000_000)?;
         for name in ["Cadillac", "Traverse City", "L'Anse", "Å", "Lake City"] {

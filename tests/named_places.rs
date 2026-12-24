@@ -3,139 +3,299 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tantivy::indexer::NoMergePolicy;
+use tantivy::{IndexWriter, Term};
 use tempfile::TempDir;
 
-fn named_places(args: &[&str]) -> Output {
+fn run(dir: &Path, command: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_named-places"))
+        .arg(command)
+        .arg("--dir")
+        .arg(dir)
         .args(args)
         .output()
-        .expect("run named-places")
+        .unwrap()
 }
 
-fn merge(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_merge"))
-        .args(args)
+fn records(out: Output) -> Vec<Value> {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn failure(out: Output, message: &str) {
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains(message), "{error}");
+}
+
+fn search(dir: &Path, query: &str, args: &[&str]) -> Vec<Value> {
+    let mut options = vec!["--query", query];
+    options.extend_from_slice(args);
+    let mut rows = records(run(dir, "search", &options));
+    let header = rows.remove(0);
+    assert_eq!(header["returned"], rows.len());
+    rows
+}
+
+fn compact(dir: &Path) {
+    let out = Command::new(env!("CARGO_BIN_EXE_merge"))
+        .arg("--dir")
+        .arg(dir)
+        .args(["--target", "1", "--segments", "4"])
         .output()
-        .expect("run merge")
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let index = riffle::open_opaque_index(dir).unwrap();
+    assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
 }
 
-fn text(output: &[u8]) -> String {
-    String::from_utf8(output.to_vec()).expect("UTF-8 process output")
-}
-
-fn fixture(path: &Path) {
-    let source = json!({
-        "type": "FeatureCollection",
-        "features": [
-            {
-                "type": "Feature",
-                "id": "n1",
-                "properties": {"name": "Pine Ridge", "place": "town", "population": "3308"},
-                "geometry": {"type": "Point", "coordinates": [-102.552263, 43.028378]}
-            },
-            {
-                "type": "Feature",
-                "id": "n2",
-                "properties": {"name": "Pine Ridge", "place": "village"},
-                "geometry": {"type": "Point", "coordinates": [-96.7, 44.3]}
-            },
-            {
-                "type": "Feature",
-                "id": "n3",
-                "properties": {"name": "Alpha City", "place": "city"},
-                "geometry": {"type": "Point", "coordinates": [-100.0, 44.0]}
-            },
-            {
-                "type": "Feature",
-                "id": "n4",
-                "properties": {"name": "Beta City", "place": "city"},
-                "geometry": {"type": "Point", "coordinates": [-101.0, 44.0]}
-            },
-            {
-                "type": "Feature",
-                "properties": {"name": "No identity", "place": "town"},
-                "geometry": {"type": "Point", "coordinates": [-99.0, 44.0]}
-            }
-        ]
+fn stage(input: &Path, lines: &str) {
+    let stream: String = lines.lines().map(|s| format!("\x1e{s}\n")).collect();
+    let hash = format!("{:x}", Sha256::digest(&stream));
+    let source = "0".repeat(64);
+    let manifest = json!({
+        "policy":"osm-shape-v1", "dataset":format!("osm:osm-shape-v1:{source}:{hash}"),
+        "source_sha256":source, "files":{"features.geojsonseq":hash},
+        "counts":{"admitted":lines.lines().count()}
     });
-    fs::write(path, serde_json::to_vec(&source).unwrap()).unwrap();
+    fs::write(input.join("manifest.json"), manifest.to_string()).unwrap();
+    fs::write(input.join("features.geojsonseq"), stream).unwrap();
+}
+
+fn build(dir: &Path, args: &[&str]) -> Output {
+    let mut options = vec!["--input", dir.parent().unwrap().to_str().unwrap()];
+    options.extend_from_slice(args);
+    run(dir, "build", &options)
+}
+
+// Five witnesses from south-dakota-251010, not a general-purpose sample.
+// © OpenStreetMap contributors (ODbL), via Geofabrik; see docs/named-places.md.
+const REPLAY: &str = include_str!("fixtures/riverside.jsonl");
+const PARKS: &str = "shape:polygon AND tags.leisure:park";
+const JAMES: &str = r#"shape:polygon AND tags.leisure:park AND name:"Riverside Park" AND geometry:$within(200ft, $query(shape:line AND tags.waterway:river AND name:"James River"))"#;
+const FUZZY: &[&str] = &["--fuzzy", "Riversdie Park"];
+const CROSS: &str = "representation_id:w219666055 AND geometry:$intersects(-98.19865 44.36055, -98.19840 44.36055, -98.19840 44.36065, -98.19865 44.36065)";
+const TOUCH: &str = "representation_id:w219666055 AND geometry:$intersects(-98.199 44.3608167, -98.1986432 44.3608167, -98.1986432 44.361, -98.199 44.361)";
+
+fn witnesses(dir: &Path) -> Vec<Value> {
+    let mut parks = search(dir, PARKS, FUZZY);
+    assert_eq!(parks.len(), 2);
+    assert_eq!(parks[0]["source_id"], "osm:w478351634");
+    assert_eq!(parks[1]["source_id"], "osm:w570064954");
+    let james = search(dir, JAMES, &[]);
+    assert_eq!(james.len(), 1);
+    assert_eq!(james[0]["representation_id"], "a1140129908");
+    assert_eq!(
+        james,
+        search(dir, r#"tags.gnis\:feature_id:"1257409""#, &[])
+    );
+    assert_eq!(james, search(dir, &JAMES.replace("200ft", "90ft"), &[]));
+    assert!(search(dir, &JAMES.replace("200ft", "80ft"), &[]).is_empty());
+    let eligible = JAMES.replace(r#"name:"Riverside Park" AND "#, "");
+    let fuzzy = search(
+        dir,
+        &eligible,
+        &["--fuzzy", "Riversdie Park", "--max-candidates", "1"],
+    );
+    assert_eq!(fuzzy, vec![parks[1].clone()]);
+    // The first edge crosses the narrow strip with both endpoints outside.
+    // Only the first vertex contacts the second rectangle, at its SE corner.
+    let line = search(dir, CROSS, &[]);
+    assert_eq!(line.len(), 1);
+    assert_eq!(line, search(dir, TOUCH, &[]));
+    assert!(search(dir, &TOUCH.replace("44.3608167", "44.360817"), &[]).is_empty());
+    let town = search(
+        dir,
+        "tags.place:town AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)",
+        &["--fuzzy", "Pine Rigde"],
+    );
+    assert_eq!(town[0]["name"], "Pine Ridge");
+    assert_eq!(town[0]["tags"]["name:lkt"], "Wazíbló");
+    assert_eq!(town[0]["match"]["edits"], 1);
+    parks.extend(james);
+    parks.extend(line);
+    parks.extend(town);
+    parks
 }
 
 #[test]
-fn builds_compacts_reopens_and_searches_the_application_slice() {
-    let temporary = TempDir::new().unwrap();
-    let source = temporary.path().join("places.geojson");
-    let index = temporary.path().join("index");
-    fixture(&source);
+fn replay_reopens_and_compacts_without_changing_stored_hits() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("index");
+    stage(root.path(), REPLAY);
+    let totals = records(build(&dir, &["--batch-size", "2"]));
+    assert_eq!(totals[0]["committed"], 5);
+    assert_eq!(totals[0]["segments"], 3);
+    failure(
+        run(
+            &dir,
+            "search",
+            &[
+                "--query",
+                PARKS,
+                "--fuzzy",
+                "Riversdie Park",
+                "--max-candidates",
+                "1",
+            ],
+        ),
+        "2 candidates",
+    );
+    let original = witnesses(&dir);
+    compact(&dir);
+    assert_eq!(original, witnesses(&dir));
+}
 
-    let build = named_places(&[
-        "build",
-        "--input",
-        source.to_str().unwrap(),
-        "--dir",
-        index.to_str().unwrap(),
-        "--dataset",
-        "fixture-2026-12-21",
-        "--batch-size",
-        "2",
-    ]);
-    assert!(build.status.success(), "{}", text(&build.stderr));
-    let summary: Value = serde_json::from_slice(&build.stdout).unwrap();
-    assert_eq!(summary["source_features"], 5);
-    assert_eq!(summary["admitted"], 4);
-    assert_eq!(summary["named"], 4);
-    assert_eq!(summary["rejected"], 1);
-    assert_eq!(summary["segments"], 2);
+fn delete(dir: &Path, source: &str) {
+    let index = riffle::open_opaque_index(dir).unwrap();
+    riffle::fuzzy::register_tokenizers(&index);
+    let field = index.schema().get_field("source_id").unwrap();
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    writer.delete_term(Term::from_field_text(field, source));
+    writer.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+}
 
-    let compact = merge(&[
-        "--dir",
-        index.to_str().unwrap(),
-        "--target",
-        "1",
-        "--segments",
-        "4",
-    ]);
-    assert!(compact.status.success(), "{}", text(&compact.stderr));
+fn remove_witnesses(dir: &Path) {
+    let original = search(dir, JAMES, &[]);
+    assert_eq!(original.len(), 1);
+    delete(dir, "osm:w324923313");
+    assert_eq!(original, search(dir, JAMES, &[]));
+    assert!(search(dir, &JAMES.replace("200ft", "90ft"), &[]).is_empty());
+    compact(dir);
+    assert_eq!(original, search(dir, JAMES, &[]));
+    delete(dir, "osm:w219666055");
+    assert!(search(dir, JAMES, &[]).is_empty());
+    assert_eq!(original, search(dir, "representation_id:a1140129908", &[]));
+}
 
-    let search = named_places(&[
-        "search",
-        "--dir",
-        index.to_str().unwrap(),
-        "--name",
-        "Pine Rigde",
-        "--bbox",
-        "-103",
-        "42.7",
-        "-102",
-        "43.3",
-    ]);
-    assert!(search.status.success(), "{}", text(&search.stderr));
-    let records: Vec<Value> = text(&search.stdout)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(records[0]["candidates"], 1);
-    assert_eq!(records[1]["source_id"], "n1");
-    assert_eq!(records[1]["dataset"], "fixture-2026-12-21");
-    assert_eq!(records[1]["name"], "Pine Ridge");
-    assert_eq!(records[1]["edit_distance"], 1);
-    assert_eq!(records[1]["properties"]["population"], "3308");
-    assert_eq!(records[1]["geometry"]["type"], "Point");
+#[test]
+fn deletion_requires_both_witnesses() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("index");
+    stage(root.path(), REPLAY);
+    records(build(&dir, &["--batch-size", "2"]));
+    remove_witnesses(&dir);
+}
 
-    let broad = named_places(&[
-        "search",
-        "--dir",
-        index.to_str().unwrap(),
-        "--name",
-        "city",
-        "--bbox",
-        "-105",
-        "40",
-        "-95",
-        "46",
-        "--max-candidates",
-        "1",
-    ]);
-    assert!(!broad.status.success());
-    assert!(text(&broad.stderr).contains("2 candidates"));
+fn point(id: u64, tags: Value) -> String {
+    json!({
+        "type":"Feature", "id":format!("n{id}"), "properties":tags,
+        "source":{"entity":format!("n{id}"),"ordinal":id,"export_ordinal":id,"decision":"node"},
+        "geometry":{"type":"Point","coordinates":[0,0]}
+    })
+    .to_string()
+}
+
+#[test]
+fn exact_strings_aliases_and_byte_limits() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("index");
+    let tags = json!({
+        "type":"commercial","id":"002","name":"North Market","name:fr":"Île Verte",
+        "alt_name":"South Street","name:etymology:wikidata":"Q555","name:signed":"yes",
+        "ref":" I 90; US 14 ;; I 90 ", "population":"0010","admin_level":"+4",
+        "x.y":"Case","literal":"true","start_date":"2020-04-30T00:00:00Z"
+    });
+    let first = point(1, tags.clone());
+    let cap = first.len() + 2;
+    stage(
+        root.path(),
+        &format!("{}\n{}", first, point(2, json!({"population":"1,234"}))),
+    );
+    let result = records(build(&dir, &["--batch-bytes", &cap.to_string()]));
+    assert_eq!(
+        result[0]["promotion_failures"],
+        json!({"admin_level":1,"population":1})
+    );
+    assert_eq!(result[0]["labeled"], 1);
+    let log = fs::read_to_string(dir.join("batches.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    let batch: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(batch["bytes"], cap);
+    let query = r#"tags.x\.y:"Case" AND tags.id:"002" AND tags.literal:"true" AND tags.start_date:"2020-04-30T00:00:00Z" AND tags.population:"0010" AND population:>9 AND route_ref:"I 90" AND label:"South Street""#;
+    let original = search(&dir, query, &[]);
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0]["tags"], tags);
+    assert_eq!(original[0]["route_ref"], json!(["I 90", "US 14"]));
+    assert_eq!(original[0]["admin_level"], Value::Null);
+    assert_eq!(original[0]["population"], 10);
+    assert_eq!(original[0]["source_type"], "node");
+    assert_eq!(
+        search(&dir, "tags.population:\"1,234\"", &[])[0]["source_id"],
+        "osm:n2"
+    );
+    assert!(search(
+        &dir,
+        r#"tags.x.y:"Case" OR tags.x\.y:"case" OR tags.ref:"I 90" OR label:Q555 OR label:yes"#,
+        &[]
+    )
+    .is_empty());
+    assert!(search(&dir, "*", &["--fuzzy", "North Street"]).is_empty());
+    let alias = search(&dir, "*", &["--fuzzy", "Ile Verte"]);
+    assert_eq!(alias[0]["match"]["label"], "Île Verte");
+    assert_eq!(alias[0]["match"]["folded"], true);
+    assert!(alias[0]["labels"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"value":"Île Verte","language":"fr","key":"name:fr"})));
+    compact(&dir);
+    assert_eq!(original, search(&dir, query, &[]));
+    assert_eq!(alias, search(&dir, "*", &["--fuzzy", "Ile Verte"]));
+}
+
+#[test]
+fn invalid_inputs_never_publish_a_receipt() {
+    let root = TempDir::new().unwrap();
+    let line = point(1, json!({"name":"Test"}));
+    stage(root.path(), &format!("{line}\n{line}"));
+    let dir = root.path().join("duplicate");
+    failure(
+        build(&dir, &["--batch-size", "1"]),
+        "duplicate or out-of-order",
+    );
+    failure(run(&dir, "search", &[]), "missing completed corpus");
+    stage(root.path(), &line);
+    failure(
+        build(&root.path().join("large"), &["--batch-bytes", "12"]),
+        "exceeds batch byte limit",
+    );
+    let path = root.path().join("features.geojsonseq");
+    fs::write(&path, format!("{line}\n")).unwrap();
+    failure(build(&root.path().join("framing"), &[]), "framing");
+    fs::write(&path, format!("\x1e{line} \n")).unwrap();
+    failure(
+        build(&root.path().join("changed"), &[]),
+        "digest or count mismatch",
+    );
+}
+
+// Exercise the same live-doc checks on a disposable copy of the complete
+// index. Never open the retained directory for writing, even on failure.
+#[test]
+#[ignore = "requires RIFFLE_SD_INDEX pointing at the retained South Dakota index"]
+fn statewide_witness_deletion() {
+    let path = std::path::PathBuf::from(std::env::var_os("RIFFLE_SD_INDEX").unwrap());
+    let root = TempDir::new_in(path.parent().unwrap()).unwrap();
+    for entry in fs::read_dir(&path).unwrap() {
+        let entry = entry.unwrap();
+        assert!(entry.file_type().unwrap().is_file());
+        fs::copy(entry.path(), root.path().join(entry.file_name())).unwrap();
+    }
+    remove_witnesses(root.path());
 }

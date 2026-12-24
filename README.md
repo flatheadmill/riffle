@@ -3,6 +3,9 @@
 Riffle supplies spatial indexing, queries and joins through Tantivy's segment
 plugin and query interfaces.
 
+The [named places quickstart](docs/named-places.md) builds a complete tagged
+South Dakota index and queries parks, rivers, towns and roads across segments.
+
 The current dependencies use fixed Git revisions. Tantivy and `tantivy-common`
 come from the same revision; `tantivy-spatial` comes from a separate revision of
 the same repository. Use `Cargo.lock` and `cargo build --locked` to retain the
