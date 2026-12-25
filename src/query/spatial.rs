@@ -176,20 +176,44 @@ pub(crate) trait PreparedSpatialQuery: Send + Sync {
     ) -> io::Result<BitSet>;
 }
 
+/// An outer-driven semi-join needs only a witness. An inner-driven
+/// probe must enumerate all eligible outer documents in its target segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinHits {
+    First,
+    All,
+}
+
 pub(crate) trait SpatialIndex: Send + Sync {
+    fn can_reverse_join(&self, relation: &SpatialRelation) -> bool;
+
     fn prepare(
         &self,
         geometry: GeometryInput<'_>,
         predicate: &SpatialPredicate,
     ) -> tantivy::Result<Box<dyn PreparedSpatialQuery>>;
 
-    fn value_heads(&self, edges: &[u8], doc_id: u32, heads: &mut Vec<u32>) -> tantivy::Result<()>;
+    fn count_valued_docs(
+        &self,
+        edges: &[u8],
+        docs: &BitSet,
+        limit: usize,
+    ) -> tantivy::Result<usize>;
+
+    fn value_heads(
+        &self,
+        edges: &[u8],
+        doc_id: u32,
+        heads: &mut Vec<u32>,
+        limit: usize,
+    ) -> tantivy::Result<()>;
 
     fn prepare_join_query(
         &self,
         edges: &[u8],
         head: u32,
         relation: &SpatialRelation,
+        hits: JoinHits,
     ) -> tantivy::Result<Box<dyn PreparedSpatialQuery>>;
 
     fn validate_join(&self, relation: &SpatialRelation) -> tantivy::Result<()>;
@@ -210,6 +234,14 @@ pub(crate) fn field_index(schema: &Schema, field: Field) -> tantivy::Result<Box<
 }
 
 impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
+    fn can_reverse_join(&self, relation: &SpatialRelation) -> bool {
+        S::DIMENSIONS == 3
+            && matches!(
+                relation,
+                SpatialRelation::Intersects | SpatialRelation::Near(_)
+            )
+    }
+
     fn prepare(
         &self,
         geometry: GeometryInput<'_>,
@@ -246,8 +278,34 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
         Ok(Box::new(query))
     }
 
-    fn value_heads(&self, edges: &[u8], doc_id: u32, heads: &mut Vec<u32>) -> tantivy::Result<()> {
-        heads.extend(EdgeReader::<S>::open(edges)?.value_heads(doc_id)?);
+    fn count_valued_docs(
+        &self,
+        edges: &[u8],
+        docs: &BitSet,
+        limit: usize,
+    ) -> tantivy::Result<usize> {
+        let reader = EdgeReader::<S>::open(edges)?;
+        let mut docs = BitSetDocSet::from(docs.clone());
+        let mut count = 0;
+        while count < limit && docs.doc() != tantivy::TERMINATED {
+            count += usize::from(reader.value_heads(docs.doc())?.len() != 0);
+            docs.advance();
+        }
+        Ok(count)
+    }
+
+    fn value_heads(
+        &self,
+        edges: &[u8],
+        doc_id: u32,
+        heads: &mut Vec<u32>,
+        limit: usize,
+    ) -> tantivy::Result<()> {
+        heads.extend(
+            EdgeReader::<S>::open(edges)?
+                .value_heads(doc_id)?
+                .take(limit),
+        );
         Ok(())
     }
 
@@ -256,6 +314,7 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
         edges: &[u8],
         head: u32,
         relation: &SpatialRelation,
+        hits: JoinHits,
     ) -> tantivy::Result<Box<dyn PreparedSpatialQuery>> {
         self.validate_join(relation)?;
         let (_, set) = EdgeReader::<S>::open(edges)?.read_geometry_set(head);
@@ -273,7 +332,10 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
                         "positive planar distance is not implemented".into(),
                     ));
                 }
-                PreparedQuery::Distance(Distance::any_within(set, *radius, options))
+                PreparedQuery::Distance(match hits {
+                    JoinHits::First => Distance::any_within(set, *radius, options),
+                    JoinHits::All => Distance::new(set, *radius, options),
+                })
             }
             SpatialRelation::Contains | SpatialRelation::Covers | SpatialRelation::CoveredBy => {
                 let query = PlaneQuery::prepare(&set).ok_or_else(|| {

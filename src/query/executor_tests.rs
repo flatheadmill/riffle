@@ -432,3 +432,229 @@ fn test_plan_literal_preserves_ring_precondition() {
     });
     let _ = index.reader().unwrap().searcher().search(&query, &Count);
 }
+
+#[test]
+fn symmetric_joins_return_every_eligible_outer_document() -> tantivy::Result<()> {
+    use crate::query::QueryParser;
+    use tantivy::collector::DocSetCollector;
+
+    for surface in ["plane", "sphere"] {
+        let mut builder = Schema::builder();
+        builder.add_custom_field("geometry", "spatial", json!({"index":surface}));
+        let kind = builder.add_text_field("kind", STRING);
+        let name = builder.add_text_field("name", STRING);
+        let schema = builder.build();
+        let index = crate::create_index_in_ram(schema.clone())?;
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        let point = |x: f64, y: f64| json!({"type":"Point","coordinates":[x,y]});
+        let p = point(0., 0.);
+        let q = point(10., 10.);
+        // In two segments, local doc zero matches. Within each segment several
+        // outer docs may match the same driving value. The other kind must not leak.
+        for batch in [
+            vec![
+                ("a", "outer", p.clone()),
+                ("c", "outer", p.clone()),
+                ("decoy", "other", p.clone()),
+                ("removed", "outer", p.clone()),
+            ],
+            vec![
+                ("b", "outer", json!([point(60., 60.), p, p])),
+                ("d", "outer", q.clone()),
+                ("nearby", "outer", point(0., 0.001)),
+                ("far", "outer", point(40., 40.)),
+            ],
+            vec![
+                ("one", "anchor", p.clone()),
+                ("many", "multi", json!([q, p])),
+                // One inner document, but more heads than the probing budget.
+                // The last head is the only witness; a truncated prefix is wrong.
+                (
+                    "overflow",
+                    "wide",
+                    json!(std::iter::repeat_n(point(55., 55.), 16)
+                        .chain(std::iter::once(p.clone()))
+                        .collect::<Vec<_>>()),
+                ),
+                ("stale", "anchor", point(40., 40.)),
+            ],
+        ] {
+            let add_fillers = batch[0].0 == "a";
+            for (id, group, geom) in batch {
+                writer.add_document(parse_document(
+                    &schema,
+                    &json!({"name":id,"kind":group,"geometry":geom}).to_string(),
+                )?)?;
+            }
+            if add_fillers {
+                // Two active outer segments, one or two inner values. Make the
+                // selective Sphere direction win the fan-out comparison.
+                for _ in 0..300 {
+                    writer.add_document(parse_document(
+                        &schema,
+                        &json!({"kind":"outer","geometry":point(50.,50.)}).to_string(),
+                    )?)?;
+                }
+                for k in ["outer", "anchor", "multi"] {
+                    writer
+                        .add_document(parse_document(&schema, &json!({"kind":k}).to_string())?)?;
+                }
+            }
+            writer.commit()?;
+        }
+        // A whole segment has the field in its schema but no spatial cells.
+        for group in ["outer", "anchor"] {
+            writer.add_document(parse_document(
+                &schema,
+                &json!({"name":"missing_only","kind":group}).to_string(),
+            )?)?;
+        }
+        writer.commit()?;
+        writer.delete_term(Term::from_field_text(name, "removed"));
+        writer.delete_term(Term::from_field_text(name, "stale"));
+        writer.commit()?;
+        let reader = index.reader()?;
+        assert_eq!(reader.searcher().segment_readers().len(), 4);
+        for merged in [false, true] {
+            if merged {
+                writer.merge(&index.searchable_segment_ids()?).wait()?;
+                reader.reload()?;
+            }
+            let searcher = reader.searcher();
+            let parser = QueryParser::for_index(&index, vec![kind]);
+            let docs = |s: &str| -> tantivy::Result<_> {
+                searcher.search(&parser.parse_query(s)?, &DocSetCollector)
+            };
+            for (query, expected) in [
+                (
+                    "kind:outer AND geometry:$intersects($query(kind:anchor))",
+                    "name:a OR name:b OR name:c",
+                ),
+                (
+                    "kind:outer AND geometry:$within(0m,$query(kind:anchor))",
+                    "name:a OR name:b OR name:c",
+                ),
+                (
+                    "kind:outer AND geometry:$intersects($query(kind:multi))",
+                    "name:a OR name:b OR name:c OR name:d",
+                ),
+                (
+                    "kind:outer AND geometry:$within(0m,$query(kind:multi))",
+                    "name:a OR name:b OR name:c OR name:d",
+                ),
+                (
+                    "kind:outer AND geometry:$within(0m,$query(kind:wide))",
+                    "name:a OR name:b OR name:c",
+                ),
+                (
+                    "kind:anchor AND geometry:$intersects($query(kind:outer))",
+                    "name:one",
+                ),
+            ] {
+                assert_eq!(docs(query)?, docs(expected)?, "{surface}: {query}");
+            }
+            assert!(
+                docs("kind:outer AND geometry:$intersects($query(name:missing_only))")?.is_empty()
+            );
+            assert!(
+                docs("name:missing_only AND geometry:$within(0m,$query(kind:outer))")?.is_empty()
+            );
+            if surface == "sphere" {
+                assert_eq!(
+                    docs("kind:outer AND geometry:$within(250m,$query(kind:anchor))")?,
+                    docs("name:a OR name:b OR name:c OR name:nearby")?
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spherical_polygon_join_preserves_closed_contact_and_holes() -> tantivy::Result<()> {
+    use crate::query::QueryParser;
+    use tantivy::collector::DocSetCollector;
+
+    let mut builder = Schema::builder();
+    let name = builder.add_text_field("name", STRING);
+    builder.add_text_field("kind", STRING);
+    builder.add_custom_field("geometry", "spatial", json!({"index":"sphere"}));
+    let schema = builder.build();
+    let index = crate::create_index_in_ram(schema.clone())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    let ring = |x: f64, y: f64, xx: f64, yy: f64| {
+        let (x, y, xx, yy) = (x * 0.1, y * 0.1, xx * 0.1, yy * 0.1);
+        json!([[x, y], [xx, y], [xx, yy], [x, yy], [x, y]])
+    };
+    let square = |x, y, xx, yy| json!({"type":"Polygon","coordinates":[ring(x,y,xx,yy)]});
+    let anchor = json!({"type":"Polygon","coordinates":[ring(0.,0.,1.,1.),ring(0.4,0.4,0.6,0.6)]});
+    for (id, g) in [
+        ("inside", square(0.1, 0.1, 0.2, 0.2)),
+        ("contains", square(-0.5, -0.5, 1.5, 1.5)),
+        ("edge", square(1., 0., 2., 1.)),
+        ("corner", square(-1., -1., 0., 0.)),
+        ("inhole", square(0.45, 0.45, 0.55, 0.55)),
+        ("acrossgap", square(1.01, 0., 2., 1.)),
+    ] {
+        writer.add_document(parse_document(
+            &schema,
+            &json!({"kind":"candidate","name":id,"geometry":g}).to_string(),
+        )?)?;
+    }
+    // A single driver value versus many outer documents. Push the other
+    // direction through the same pairs below by using a singleton outer.
+    for _ in 0..128 {
+        writer.add_document(parse_document(
+            &schema,
+            &json!({"kind":"candidate","geometry":{"type":"Point","coordinates":[40.,10.]}})
+                .to_string(),
+        )?)?;
+    }
+    writer.commit()?;
+    writer.add_document(parse_document(
+        &schema,
+        &json!({"name":"anchor","geometry":anchor}).to_string(),
+    )?)?;
+    writer.commit()?;
+    let parser = QueryParser::for_index(&index, vec![name]);
+    let searcher = index.reader()?.searcher();
+    let docs = |s: &str| -> tantivy::Result<_> {
+        searcher.search(&parser.parse_query(s)?, &DocSetCollector)
+    };
+    for (op, wider) in [
+        ("intersects(", false),
+        ("within(0m,", false),
+        ("within(110m,", false),
+        ("within(112m,", true),
+    ] {
+        let join = |o: &str, i: &str| format!("{o} AND geometry:${op}$query({i}))");
+        let common = "name:inside OR name:contains OR name:edge OR name:corner";
+        let expected = if wider {
+            format!("{common} OR name:acrossgap")
+        } else {
+            common.into()
+        };
+        assert_eq!(
+            docs(&join("kind:candidate", "name:anchor"))?,
+            docs(&expected)?,
+            "{op}"
+        );
+        for (id, hit) in [
+            ("inside", true),
+            ("contains", true),
+            ("edge", true),
+            ("corner", true),
+            ("inhole", false),
+            ("acrossgap", wider),
+        ] {
+            assert_eq!(
+                !docs(&join("name:anchor", &format!("name:{id}")))?.is_empty(),
+                hit,
+                "{op} {id}"
+            );
+        }
+    }
+    Ok(())
+}

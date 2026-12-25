@@ -7,6 +7,8 @@
 #[path = "executor_tests.rs"]
 mod tests;
 
+mod join;
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -16,7 +18,6 @@ use tantivy::index::SegmentId;
 use tantivy::query::{BitSetDocSet, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::Field;
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED};
-use tantivy_spatial::cell_index_reader::CellIndexReader;
 
 use super::spatial::{field_index, GeometryInput, PreparedSpatialQuery};
 use super::SpatialPredicate;
@@ -107,12 +108,12 @@ pub enum SegmentResult {
 
 impl StageOutput {
     /// Extract the bitset for a segment, building one from scored results if necessary.
-    fn bitset_for(&self, segment_id: &SegmentId, max_doc: u32) -> BitSet {
-        match self.results.get(segment_id) {
-            Some(SegmentResult::Match(bitset)) => bitset.clone(),
+    fn take_bitset(&mut self, segment_id: &SegmentId, max_doc: u32) -> BitSet {
+        match self.results.remove(segment_id) {
+            Some(SegmentResult::Match(bitset)) => bitset,
             Some(SegmentResult::Scored(results)) => {
                 let mut bitset = BitSet::with_max_value(max_doc);
-                for &(doc_id, _) in results {
+                for (doc_id, _) in results {
                     bitset.insert(doc_id);
                 }
                 bitset
@@ -162,7 +163,7 @@ fn evaluate(
                 GeometryInput::GeoJson(geometry),
                 &SpatialPredicate::Intersects,
             )?;
-            search_prepared(*field, query.as_ref(), &filter_output, segments)
+            search_prepared(*field, query.as_ref(), filter_output, segments)
         }
 
         PlanNode::Within {
@@ -177,7 +178,7 @@ fn evaluate(
                 GeometryInput::GeoJson(geometry),
                 &SpatialPredicate::DistanceWithin(*radius),
             )?;
-            search_prepared(*field, query.as_ref(), &filter_output, segments)
+            search_prepared(*field, query.as_ref(), filter_output, segments)
         }
 
         PlanNode::Knn { .. } => {
@@ -194,58 +195,14 @@ fn evaluate(
             implementation.validate_join(relation)?;
             let inner_output = evaluate(inner, searcher, segments)?;
             let outer_output = evaluate(outer, searcher, segments)?;
-            let mut results = HashMap::new();
-            for reader in segments {
-                let outer_bitset = outer_output.bitset_for(&reader.segment_id(), reader.max_doc());
-                let mut result_bitset = BitSet::with_max_value(reader.max_doc());
-                if let Some(spatial) = SpatialFieldReader::open(reader, *field)? {
-                    // Check the cell format even though outer values come from the document
-                    // directory.
-                    CellIndexReader::open(spatial.cells_bytes())?;
-                    let mut outer_docs = BitSetDocSet::from(outer_bitset);
-                    let mut value_heads = Vec::new();
-                    let mut doc_id = outer_docs.doc();
-                    while doc_id != TERMINATED {
-                        value_heads.clear();
-                        implementation.value_heads(
-                            spatial.edges_bytes(),
-                            doc_id,
-                            &mut value_heads,
-                        )?;
-                        for &head in &value_heads {
-                            let query = implementation.prepare_join_query(
-                                spatial.edges_bytes(),
-                                head,
-                                relation,
-                            )?;
-                            for probe_reader in segments {
-                                if let Some(probe) = SpatialFieldReader::open(probe_reader, *field)?
-                                {
-                                    let filter = inner_output.bitset_for(
-                                        &probe_reader.segment_id(),
-                                        probe_reader.max_doc(),
-                                    );
-                                    let hits = query.search(
-                                        &probe,
-                                        probe_reader.max_doc(),
-                                        Some(&filter),
-                                    )?;
-                                    if hits.len() > 0 {
-                                        result_bitset.insert(doc_id);
-                                        break;
-                                    }
-                                }
-                            }
-                            if result_bitset.contains(doc_id) {
-                                break;
-                            }
-                        }
-                        doc_id = outer_docs.advance();
-                    }
-                }
-                results.insert(reader.segment_id(), SegmentResult::Match(result_bitset));
-            }
-            Ok(StageOutput { results })
+            join::execute(
+                implementation.as_ref(),
+                *field,
+                relation,
+                segments,
+                outer_output,
+                inner_output,
+            )
         }
     }
 }
@@ -253,13 +210,13 @@ fn evaluate(
 fn search_prepared(
     field: Field,
     query: &dyn PreparedSpatialQuery,
-    filters: &StageOutput,
+    mut filters: StageOutput,
     segments: &[SegmentReader],
 ) -> tantivy::Result<StageOutput> {
     let mut results = HashMap::new();
     for reader in segments {
         let hits = if let Some(spatial) = SpatialFieldReader::open(reader, field)? {
-            let filter = filters.bitset_for(&reader.segment_id(), reader.max_doc());
+            let filter = filters.take_bitset(&reader.segment_id(), reader.max_doc());
             query.search(&spatial, reader.max_doc(), Some(&filter))?
         } else {
             BitSet::with_max_value(reader.max_doc())

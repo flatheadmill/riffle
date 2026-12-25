@@ -24,3 +24,13 @@ the package version does not preserve Rust type identity across sources.
 Register the spatial plugin before constructing writers. After reopening an
 index, `open_opaque_index` attaches the plugin again. The spatial query and join
 interfaces are in `riffle::query`; the examples show document input and queries.
+
+A spatial join returns eligible **outer documents**, not matching pairs. For
+spherical intersection and distance joins, the executor can probe outward from
+a small inner side. It counts eligible documents and checks the number of
+stored inner geometry values against the fan-out across active outer segments.
+Before reversing, it checks that enough eligible outer documents actually
+have values. Positive-radius searches use a larger margin because each probe
+must search the distance boundary. When the estimate is close, it keeps the
+outer-driven search and stops at the first inner witness. Plane joins keep their existing direction. This choice
+changes neither the query syntax nor the index format.
