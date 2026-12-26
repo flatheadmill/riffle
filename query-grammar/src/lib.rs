@@ -367,6 +367,140 @@ mod tests {
     }
 
     #[test]
+    fn row_conjunction_is_one_leaf_and_calls_are_not_deduplicated() {
+        use super::UserInputLeaf;
+
+        let call = "tags:$exists(key:amenity AND value:school)";
+        let expected = UserInputAst::from(UserInputLeaf::RowExists {
+            field: "tags".into(),
+            predicates: vec![
+                ("key".into(), "amenity".into()),
+                ("value".into(), "school".into()),
+            ],
+        });
+        for text in [
+            call,
+            "tags : $exists( key : 'amenity' \nAND\tvalue : \"school\" )",
+            "tags\t:\n$exists(key\t:amenity AND value\n:school)",
+        ] {
+            assert_eq!(parse_query(text).unwrap(), expected, "{text}");
+            assert_eq!(parse_query_lenient(text), (expected.clone(), vec![]));
+        }
+        assert!(expected.has_extension());
+        assert_eq!(
+            serde_json::to_value(&expected).unwrap(),
+            serde_json::json!({
+                "type": "row_exists", "field": "tags",
+                "predicates": [["key", "amenity"], ["value", "school"]]
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(parse_query("tags:*").unwrap()).unwrap(),
+            serde_json::json!({"type": "exists", "field": "tags"})
+        );
+
+        let text = r#"tags:$exists(a\:b:"AND ) \"$exists(\"" AND c:'é' AND c:"")"#;
+        let quoted = UserInputAst::from(UserInputLeaf::RowExists {
+            field: "tags".into(),
+            predicates: vec![
+                ("a:b".into(), "AND ) \"$exists(\"".into()),
+                ("c".into(), "é".into()),
+                ("c".into(), String::new()),
+            ],
+        });
+        assert_eq!(parse_query(text).unwrap(), quoted);
+        assert_eq!(parse_query_lenient(text), (quoted, vec![]));
+
+        // Retain ordinary word vs. quoted escape rules, not an analyzer.
+        for (literal, value) in [(r"caf\é", r"caf\é"), (r#""caf\é""#, "café")] {
+            let text = format!("tags:$exists(key:{literal})");
+            let ast = UserInputLeaf::RowExists {
+                field: "tags".into(),
+                predicates: vec![("key".into(), value.into())],
+            };
+            assert_eq!(parse_query(&text).unwrap(), ast.into());
+        }
+
+        let join = format!("geo:$intersects($query({call}))");
+        for (left, right) in [
+            ("tags:$exists(key:amenity)", "tags:$exists(value:school)"),
+            (call, call),
+            (&join, &join),
+        ] {
+            let text = format!("{left} AND {right}");
+            let pair = UserInputAst::and(vec![
+                parse_query(left).unwrap(),
+                parse_query(right).unwrap(),
+            ]);
+            assert_eq!(parse_query(&text).unwrap(), pair);
+            assert_eq!(parse_query_lenient(&text), (pair, vec![]));
+        }
+        for text in [
+            r#"title:"$exists(key:amenity)""#,
+            "tags:*",
+            "title:/$exists(x)/",
+        ] {
+            let ast = parse_query(text).unwrap();
+            assert!(!ast.has_extension());
+            assert_eq!(parse_query_lenient(text), (ast, vec![]));
+        }
+    }
+
+    #[test]
+    fn malformed_row_call_poisons_the_whole_expression() {
+        // A field group can neither supply nor override ownership.
+        for text in [
+            "$exists(key:x)",
+            "tags:($exists(key:x))",
+            "title:(tags:$exists(key:x))",
+        ] {
+            assert_poisoned(parse_query(text).unwrap());
+            assert_poisoned(parse_query_lenient(text).0);
+        }
+        for bad in [
+            "tags:$unknown(key:x)",
+            "tags:$EXISTS(key:x)",
+            "tags::$exists(key:x)",
+            "tags:$exists (key:x)",
+            "tags:$exists()",
+            "tags:$exists(*)",
+            "tags:$exists(key:*)",
+            "tags:$exists(key:)",
+            "tags:$exists(key::x)",
+            "tags:$exists(key:x,)",
+            "tags:$exists(key:x AND)",
+            "tags:$exists(key:x AND AND value:y)",
+            "tags:$exists(key:x value:y)",
+            "tags:$exists(key:x OR value:y)",
+            "tags:$exists(key:x and value:y)",
+            "tags:$exists(key:x && value:y)",
+            "tags:$exists(key:AND)",
+            "tags:$exists(key:x*)",
+            "tags:$exists(key:$fuzzy('x'))",
+            "tags:$exists(NOT key:x)",
+            "tags:$exists(-key:x)",
+            "tags:$exists((key:x))",
+            "tags:$exists(key:$exists(a:x))",
+            "tags:$exists(key:[1 TO 3])",
+            "tags:$exists(key:>=2)",
+            "tags:$exists(key:/re/)",
+            "tags:$exists(key:x^2)",
+            "tags:$exists(key:x~1)",
+            "tags:$exists(key:'unfinished)",
+            "tags:$exists(key:x",
+            "tags:$exists(key:x))",
+            "tags:$exists(key:x)foo",
+            "tags:$exists(key:x)^2foo",
+        ] {
+            let text = format!("kind:park AND -{bad}");
+            assert!(parse_query(&text).is_err(), "{text}");
+            let (ast, errors) = parse_query_lenient(&text);
+            assert!(!errors.is_empty(), "{text}");
+            assert_poisoned(ast);
+        }
+    }
+
+    #[test]
     fn unparsed_suffix_cannot_hide_a_reserved_call() {
         // An extra closing delimiter can stop recovery before a negated call.
         let text = "kind:park ) AND -label:$fuzzy(bad)";

@@ -10,7 +10,7 @@ use nom::character::complete::{
 };
 use nom::combinator::{cut, eof, map, map_res, opt, peek, recognize, value, verify};
 use nom::error::{Error, ErrorKind};
-use nom::multi::{many0, many1, separated_list0};
+use nom::multi::{many0, many1, separated_list0, separated_list1};
 use nom::sequence::{delimited, preceded, separated_pair, terminated, tuple};
 
 use super::user_input_ast::{
@@ -616,20 +616,59 @@ fn spatial_infallible(inp: &str) -> JResult<&str, Option<UserInputLeaf>> {
 // Reserve unknown adjacent calls too: ordinary parsing can consume their
 // name and argument as two unrelated clauses.
 fn reserved_call(inp: &str) -> IResult<&str, &str> {
+    // Reserve even after a doubled field separator: the lenient word
+    // parser could otherwise swallow ":$exists(...". The actual call
+    // parser still requires the original input to start with '$'.
+    let inp = inp.trim_start_matches([':', ' ', '\t', '\r', '\n']);
     let (rest, name) = recognize(tuple((
         char('$'),
         satisfy(|c| c.is_ascii_alphabetic() || c == '_'),
         many0(satisfy(|c| c.is_ascii_alphanumeric() || c == '_')),
     )))(inp)?;
-    if rest.starts_with('(') || (name == "$fuzzy" && rest.trim_start().starts_with('(')) {
+    if rest.starts_with('(')
+        || (matches!(name, "$fuzzy" | "$exists") && rest.trim_start().starts_with('('))
+    {
         Ok((rest, name))
     } else {
         Err(nom::Err::Error(Error::new(inp, ErrorKind::Tag)))
     }
 }
 
+// Parse the row conjunction here, not with the document Boolean grammar.
+// Operator-shaped values (ranges, presence, regexes, etc.) require quotes.
+fn row_equality(inp: &str) -> IResult<&str, (String, String)> {
+    let (inp, child) = field_name(inp)?;
+    let (inp, (_, value)) = verify(simple_term, |(delimiter, value)| {
+        *delimiter != Delimiter::None
+            || (!value.starts_with(['/', '+'])
+                && !value.contains(['<', '>', '=', '!', '~', '*', '?', ',']))
+    })(inp)?;
+    Ok((inp, (child, value)))
+}
+
+fn row_exists(inp: &str) -> IResult<&str, UserInputLeaf> {
+    let (inp, predicates) = delimited(
+        tuple((tag("$exists("), multispace0)),
+        separated_list1(tuple((multispace1, tag("AND"), multispace1)), row_equality),
+        tuple((multispace0, char(')'))),
+    )(inp)?;
+    // After the first operand the outer grammar can accept adjacent terms.
+    // Do not let a suffix become a new sibling; the boost belongs outside.
+    peek(preceded(fallible(boost), alt((multispace1, tag(")"), eof))))(inp)?;
+    Ok((
+        inp,
+        UserInputLeaf::RowExists {
+            field: String::new(),
+            predicates,
+        },
+    ))
+}
+
 fn extension(inp: &str) -> IResult<&str, UserInputLeaf> {
-    reserved_call(inp)?;
+    let (_, name) = reserved_call(inp)?;
+    if name == "$exists" {
+        return cut(row_exists)(inp);
+    }
     cut(map(
         delimited(
             tuple((tag("$fuzzy("), multispace0)),
@@ -645,10 +684,10 @@ fn extension_infallible(inp: &str) -> JResult<&str, Option<UserInputLeaf>> {
         Ok((rest, leaf)) => Ok((rest, (Some(leaf), Vec::new()))),
         Err(_) => {
             let (_, name) = reserved_call(inp).expect("reserved call precondition");
-            let message = if name == "$fuzzy" {
-                "expected $fuzzy(\"text\") with one quoted argument".to_owned()
-            } else {
-                format!("unknown extension {name}")
+            let message = match name {
+                "$fuzzy" => "expected $fuzzy(\"text\") with one quoted argument".to_owned(),
+                "$exists" => "expected $exists(child:value AND ...)".to_owned(),
+                _ => format!("unknown extension {name}"),
             };
             Ok((
                 "",
@@ -1538,7 +1577,7 @@ fn rewrite_ast(mut input: UserInputAst) -> UserInputAst {
         // remove duplicate child clauses
         // e.g. (+a +b) OR (+c +d) OR (+a +b)  => (+a +b) OR (+c +d)
         let mut seen = FnvHashSet::default();
-        sub_clauses.retain(|term| seen.insert(term.clone()));
+        sub_clauses.retain(|term| term.1.has_row_exists() || seen.insert(term.clone()));
 
         // Removes unnecessary children clauses in AST
         //

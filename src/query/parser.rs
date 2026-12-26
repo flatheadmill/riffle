@@ -7,7 +7,8 @@ use tantivy::tokenizer::TokenizerManager;
 use tantivy::{query_grammar as ordinary, Index, Score};
 
 use super::{
-    PlanNode, QueryParserError, SpatialExecutor, SpatialPredicate, SpatialQuery, SpatialRelation,
+    ExistsPlan, PlanNode, QueryParserError, RowPredicate, SpatialExecutor, SpatialPredicate,
+    SpatialQuery, SpatialRelation,
 };
 use crate::fuzzy;
 
@@ -555,6 +556,20 @@ impl QueryParser {
                 ordinary::UserInputLeaf::Set { field, elements }
             }
             UserInputLeaf::Exists { field } => ordinary::UserInputLeaf::Exists { field },
+            UserInputLeaf::RowExists { field, predicates } => {
+                let rows = predicates
+                    .into_iter()
+                    .map(|(child, value)| RowPredicate::equal(child, value));
+                return match ExistsPlan::resolve(&self.schema, &field, rows) {
+                    Ok(plan) => (Node::Query(Box::new(plan)), Vec::new()),
+                    Err(error) => (
+                        Node::Omitted,
+                        vec![QueryParserError::UnsupportedQuery(format!(
+                            "{path}.{field}:$exists: {error}"
+                        ))],
+                    ),
+                };
+            }
             UserInputLeaf::Regex { field, pattern } => {
                 ordinary::UserInputLeaf::Regex { field, pattern }
             }

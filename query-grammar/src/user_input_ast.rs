@@ -39,6 +39,11 @@ pub enum UserInputLeaf {
     Exists {
         field: String,
     },
+    /// One repeated-row witness. These ordered equalities are not document clauses.
+    RowExists {
+        field: String,
+        predicates: Vec<(String, String)>,
+    },
     Regex {
         field: Option<String>,
         pattern: String,
@@ -67,6 +72,21 @@ impl UserInputLeaf {
     pub(crate) fn set_field(self, field: Option<String>) -> Self {
         match self {
             Self::Fuzzy { text, .. } => Self::Fuzzy { field, text },
+            Self::RowExists { mut predicates, .. } => match field {
+                Some(mut field) => {
+                    // Ordinary field_name consumes tabs and line breaks before ':'.
+                    // Here those delimiters, unlike an escaped space, are whitespace.
+                    for name in
+                        std::iter::once(&mut field).chain(predicates.iter_mut().map(|p| &mut p.0))
+                    {
+                        name.truncate(name.trim_end_matches(['\t', '\r', '\n']).len());
+                    }
+                    Self::RowExists { field, predicates }
+                }
+                None => Self::InvalidExtension {
+                    message: "$exists requires an explicit group field".into(),
+                },
+            },
             Self::InvalidExtension { .. } => self,
             UserInputLeaf::Literal(mut literal) => {
                 literal.field_name = field;
@@ -104,7 +124,12 @@ impl UserInputLeaf {
 
     pub(crate) fn set_default_field(&mut self, default_field: String) {
         match self {
-            // A field group must not silently acquire or erase ownership of a fuzzy call.
+            // A field group cannot supply or shadow the owner of a call.
+            Self::RowExists { .. } => {
+                *self = Self::InvalidExtension {
+                    message: format!("$exists cannot appear inside field group {default_field}"),
+                }
+            }
             Self::Fuzzy { .. } => {
                 *self = Self::InvalidExtension {
                     message: format!("$fuzzy cannot appear inside field group {default_field}"),
@@ -135,6 +160,16 @@ impl Debug for UserInputLeaf {
                     write!(formatter, "{field}:")?;
                 }
                 write!(formatter, "$fuzzy({text:?})")
+            }
+            Self::RowExists { field, predicates } => {
+                write!(formatter, "{field}:$exists(")?;
+                for (i, (child, value)) in predicates.iter().enumerate() {
+                    if i != 0 {
+                        write!(formatter, " AND ")?;
+                    }
+                    write!(formatter, "{child}:{value:?}")?;
+                }
+                write!(formatter, ")")
             }
             Self::InvalidExtension { message } => write!(formatter, "<invalid: {message}>"),
             UserInputLeaf::Literal(literal) => literal.fmt(formatter),
@@ -348,11 +383,24 @@ impl UserInputAst {
         self.any_leaf(|leaf| matches!(leaf, UserInputLeaf::Fuzzy { .. }))
     }
 
+    // Deduplication must not erase a witness scope, even inside a repeated join.
+    pub(crate) fn has_row_exists(&self) -> bool {
+        self.any_leaf(|leaf| match leaf {
+            UserInputLeaf::RowExists { .. } => true,
+            UserInputLeaf::Spatial {
+                inner_query: Some(inner),
+                ..
+            } => inner.has_row_exists(),
+            _ => false,
+        })
+    }
+
     pub fn has_extension(&self) -> bool {
         self.any_leaf(|leaf| {
             matches!(
                 leaf,
                 UserInputLeaf::Fuzzy { .. }
+                    | UserInputLeaf::RowExists { .. }
                     | UserInputLeaf::InvalidExtension { .. }
                     | UserInputLeaf::Spatial { .. }
             )

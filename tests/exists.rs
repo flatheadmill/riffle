@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use raddle::{Child, Group, RaddlePlugin};
-use riffle::query::{ExistsPlan, RowPredicate as Row};
+use riffle::fuzzy;
+use riffle::query::{ExistsPlan, QueryParser, QueryPlan, RowPredicate as Row};
+use riffle::query_grammar::{self, UserInputLeaf};
 use tantivy::collector::Count;
 use tantivy::indexer::NoMergePolicy;
-use tantivy::query::{EnableScoring, Query, Weight};
-use tantivy::schema::{Schema, STRING};
+use tantivy::query::{BooleanQuery, EmptyQuery, EnableScoring, Query, Weight};
+use tantivy::schema::{Schema, TextFieldIndexing, TextOptions, STORED, STRING};
 use tantivy::{DocSet, Index, IndexWriter, SegmentReader, TantivyDocument, Term, TERMINATED};
 
 fn schema() -> tantivy::Result<Schema> {
@@ -69,6 +71,75 @@ fn empty_index_rejects_invalid_groups_and_children_at_resolution() -> tantivy::R
         .weight(EnableScoring::disabled_from_schema(
             &Schema::builder().build()
         ))
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn row_calls_resolve_before_search_and_cannot_disappear_under_exclusion() -> tantivy::Result<()> {
+    let schema = schema()?;
+    let parser = QueryParser::new(
+        schema.clone(),
+        vec![schema.get_field("parent")?],
+        Default::default(),
+    );
+    let one = parser
+        .parse_query(r#"history:$exists(crop:Red AND crop:"red")"#)
+        .unwrap();
+    let plan = one.downcast_ref::<ExistsPlan>().unwrap();
+    assert_eq!(plan.group(), "history");
+    assert_eq!(
+        plan.predicates().collect::<Vec<_>>(),
+        [Row::equal("crop", "Red"), Row::equal("crop", "red")]
+    );
+    let call = "history:$exists(crop:Red)";
+    let two = parser.parse_query(&format!("{call} AND {call}")).unwrap();
+    let clauses = two.downcast_ref::<BooleanQuery>().unwrap().clauses();
+    assert_eq!(clauses.len(), 2);
+    assert!(clauses.iter().all(|(_, q)| q.is::<ExistsPlan>()));
+
+    for bad in [
+        "missing:$exists(crop:Red)",
+        "parent:$exists(crop:Red)",
+        "geometry:$exists(crop:Red)",
+        "history.path:$exists(crop:Red)",
+        "history:$exists(crop:x AND missing:y)",
+        "history:$exists(parent:x)",
+        "history:$exists(comment:x)",
+        "history:$exists(year:2020)",
+        "$exists(crop:Red)",
+        "history:($exists(crop:Red))",
+        "parent:(history:$exists(crop:Red))",
+        "history:$exists(crop:Red OR crop:blue)",
+        "history:$exists (crop:Red)",
+        "history:$unknown(crop:Red)",
+        "geometry:$within(1km, $query(history:$exists(comment:x)))",
+        "geometry:$within(1km, $query(history:$exists(crop:)))",
+    ] {
+        let text = format!("parent:ok AND -{bad}");
+        assert!(parser.parse_query(&text).is_err(), "{text}");
+        let (ast, _) = query_grammar::parse_query_lenient(&text);
+        assert!(
+            parser.build_query_from_user_input_ast(ast.clone()).is_err(),
+            "{text}"
+        );
+        for (query, errors) in [
+            parser.parse_query_lenient(&text),
+            parser.build_query_from_user_input_ast_lenient(ast),
+        ] {
+            assert!(
+                query.is::<EmptyQuery>() && !errors.is_empty(),
+                "{text}: {query:?}"
+            );
+        }
+    }
+    assert!(parser.parse_query(&format!("-{call}")).is_err());
+    let empty = UserInputLeaf::RowExists {
+        field: "history".into(),
+        predicates: vec![],
+    };
+    assert!(parser
+        .build_query_from_user_input_ast(empty.into())
         .is_err());
     Ok(())
 }
@@ -139,6 +210,29 @@ fn one_weight_obeys_each_supplied_snapshot() -> tantivy::Result<()> {
     let segment = old.segment_reader(0);
     assert_eq!(scored(&*weight, segment)?, [(0, 1.0), (2, 1.0)]);
     assert_eq!(old.search(&plan, &Count)?, 2);
+
+    let parser = QueryParser::for_index(&index, vec![]);
+    // More witnesses don't change a call's score. Explicit duplicate
+    // calls, unlike duplicate rows, contribute two parent scores.
+    let red = "history:$exists(crop:Red)";
+    for (text, score) in [(format!("{red}^3"), 3.), (format!("{red} OR {red}"), 2.)] {
+        let query = parser.parse_query(&text).unwrap();
+        let weight = query.weight(EnableScoring::enabled_from_searcher(&old))?;
+        assert_eq!(
+            scored(&*weight, segment)?,
+            [(0, score), (1, score), (2, score), (5, score)]
+        );
+    }
+    for (formula, count) in [
+        ("crop:Red AND crop:red", 0),
+        ("crop:Red AND crop:Red", 4),
+        (r#"crop:"""#, 2),
+    ] {
+        let query = parser
+            .parse_query(&format!("history:$exists({formula})"))
+            .unwrap();
+        assert_eq!(old.search(&*query, &Count)?, count);
+    }
     // Parent "twice" has both years, but no row can witness both ranges.
     let impossible = ExistsPlan::resolve(
         &schema,
@@ -190,5 +284,61 @@ fn one_weight_obeys_each_supplied_snapshot() -> tantivy::Result<()> {
     assert_eq!(scored(&*weight, new.segment_reader(0))?, [(2, 1.0)]);
     assert_eq!(scored(&*weight, segment)?, [(0, 1.0), (2, 1.0)]);
     assert!(weight.explain(new.segment_reader(0), 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn row_equality_is_exact_and_filters_before_the_fuzzy_bound() -> tantivy::Result<()> {
+    let mut builder = Schema::builder();
+    let analyzed = |tokenizer| {
+        TextOptions::default()
+            .set_indexing_options(TextFieldIndexing::default().set_tokenizer(tokenizer))
+    };
+    let fields = fuzzy::Fields {
+        canonical: builder.add_text_field("name", analyzed(fuzzy::NAME_TOKENIZER)),
+        folded: builder.add_text_field("folded", analyzed(fuzzy::FOLDED_NAME_TOKENIZER)),
+        stored: builder.add_text_field("label", STORED),
+        identity: builder.add_text_field("id", STRING | STORED),
+    };
+    Group::add_to_schema(&mut builder, "tags", [Child::string(1, "name", true)])?;
+    let schema = builder.build();
+    let group = Group::from_schema(&schema)?;
+    let name = group.string_field("name")?;
+    let index = Index::builder()
+        .schema(schema.clone())
+        .register_plugin(Arc::new(RaddlePlugin::new(&schema)?))
+        .create_in_ram()?;
+    fuzzy::register_tokenizers(&index);
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 30_000_000)?;
+    for (id, value) in [("a", "École"), ("b", "E\u{301}cole"), ("c", "école")] {
+        let mut doc = TantivyDocument::new();
+        doc.add_text(fields.identity, id);
+        for field in [fields.canonical, fields.folded, fields.stored] {
+            doc.add_text(field, "School");
+        }
+        let mut row = group.row();
+        row.set_str(name, value)?;
+        group.attach(&mut doc, vec![row])?;
+        writer.add_document(doc)?;
+    }
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+    let mut parser = QueryParser::for_index(&index, vec![]);
+    parser.register_fuzzy(fields, 1).unwrap();
+    let call = r#"label:$fuzzy("Schol")"#;
+    let query = parser.parse_query(call).unwrap();
+    assert!(searcher
+        .search(&*query, &Count)
+        .unwrap_err()
+        .to_string()
+        .contains("3 candidates"));
+    let text = format!("{call} AND tags:$exists(name:École)");
+    let QueryPlan::Fuzzy(plan) = parser.parse_plan(&text).unwrap() else {
+        panic!()
+    };
+    let result = plan.search(&searcher, 10)?;
+    assert_eq!(result.candidates, 1);
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].source_id, "a");
     Ok(())
 }
