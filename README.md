@@ -33,7 +33,9 @@ See [exact same-row membership](docs/exists.md) for the typed API and
 combined Raddle/S2 fixture. The quickstart's `tags` field is ordinary JSON.
 The separate [South Dakota scale experiment](docs/raddle-scale.md) indexes
 all 2,531,010 properties as Raddle rows and measures validation, group open,
-row matching and mixed queries before and after compaction.
+row matching and mixed queries before and after compaction. See
+[reader-owned Raddle bundles](docs/validated-bundle.md) for the retained
+index comparison and the cost of reloading readers.
 
 ## Dependencies
 

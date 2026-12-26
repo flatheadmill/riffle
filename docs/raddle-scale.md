@@ -1,5 +1,9 @@
 # South Dakota: the cost of opening a repeated group
 
+The timings here describe the `2540963` baseline. Registered segment
+readers now validate Raddle during construction. See the [retained bundle
+comparison](validated-bundle.md) to measure that change without rebuilding.
+
 This is a replay of the **historical** `south-dakota-251010` conversion, not
 a recipe for a moving download. It uses all 1,225,614 features, not a sample.
 Source: © OpenStreetMap contributors (ODbL), via Geofabrik. See
