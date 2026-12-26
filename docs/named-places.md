@@ -64,9 +64,10 @@ copy the existing corpus rather than convert again:
 python3 scripts/quickstart.py "$pbf" "${out}-retry" --from-corpus "$out/corpus"
 ```
 
-If the corpus is incomplete or corrupt, omit `--from-corpus`. Never append to
-a partial index. A completed ingest is not proof that merging and the
-reopened checks succeeded.
+If the corpus is incomplete or corrupt, omit `--from-corpus`. For interrupted
+ingest, [manual resume](#resume-a-manual-ingest) can instead keep the
+committed prefix in place. Never append by guessing a source offset.
+A completed ingest is not proof that merging and the reopened checks succeeded.
 
 ## Manual build
 
@@ -80,6 +81,41 @@ python3 scripts/geofabrik.py "$pbf" "$out/corpus"
 target/release/named-places build --input "$out/corpus" --dir "$out/index" \
     --batch-size 50000 --batch-bytes 33554432
 ```
+
+### Resume a manual ingest
+
+Keep the **exact** `named-places` executable used to start the build. For a
+long run copy it out of Cargo's target directory before starting. A rebuild,
+even from the same source, might produce a different binary. For example,
+after the manual build command above is interrupted, if its binary is
+still in place:
+
+```sh
+target/release/named-places build --resume \
+    --input "$out/corpus" --dir "$out/index" \
+    --batch-size 50000 --batch-bytes 33554432
+```
+
+Use the original manifest, feature stream and limits. This option resumes
+**ingest**, not PBF conversion, compaction or the quickstart driver. It does
+not copy the corpus. If no initial tagged commit was published, start a fresh
+index. Older completed indexes can still be searched and merged, not resumed.
+
+The writer commits the byte boundary, source identity, counts and digests
+with the data in Tantivy's metadata. Under the exclusive writer lock, resume
+checks the schema, spatial components, file checksums, document counts and
+last indexed source line. It reads and transforms the committed source prefix
+again to verify its digest, ordering and batch boundaries, **without indexing
+those rows again**. This costs a sequential replay. It never trusts a
+`batches.jsonl` tail or a buffered file position.
+
+A tagged partial index cannot be searched or merged. After the final commit,
+the same command can regenerate a missing receipt or logical batch ledger
+**before compaction**. A conflicting receipt is an error. Segment inventories
+describe the original completed ingest; one batch can flush several segments.
+This supports ordinary process interruption with one writer, not power-loss
+recovery or repair of an index modified by other tools. Do not run resume
+against a merged or edited index. Run the checks below separately.
 
 ## Query, compact, repeat
 
@@ -157,9 +193,9 @@ object at a time is decoded; neither step builds a statewide in-memory ID set.
   records header, digests, versions, shape decisions, omissions and known
   relation-type recovery. Other differences retain both maps in
   `tag-differences.jsonl`. The builder checks order, IDs, framing, count and
-  digest. A single record exceeding the byte limit fails. `batches.jsonl`
-  records commit boundaries; `corpus-ingest.json` records completion and
-  **initial** segments. A failed build is not searchable through this CLI.
+  digest. A single record exceeding the byte limit fails. At EOF `batches.jsonl`
+  records deterministic logical batch boundaries and digests;
+  `corpus-ingest.json` binds the EOF checkpoint, ledger and **initial** segments. A failed build is not searchable through this CLI.
 
 ## Query fields
 

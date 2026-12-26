@@ -34,7 +34,9 @@ mod segments;
 #[allow(dead_code)]
 mod support;
 use blocks::{BlockCache, IndexedField};
-use support::{create_file, file_sha256, sha256, write_json, IngestRecord, Result};
+use support::{
+    create_file, executable_record, file_sha256, sha256, write_json, IngestRecord, Result,
+};
 
 #[derive(Parser)]
 #[command(about = "Measure Sphere distance search on an identified corpus")]
@@ -504,61 +506,6 @@ fn search(
         ids,
         json!({"search_ns": search_ns, "extraction_ns": extraction_ns, "deleted_hits_removed": deleted_hits_removed, "deleted_doc_addresses": deleted_doc_addresses, "segments": diagnostics}),
     ))
-}
-
-fn dependency_sources(lock: &str) -> Result<(Vec<Value>, Vec<Value>)> {
-    let mut sections = Vec::<(bool, BTreeMap<&str, String>)>::new();
-    let mut active = false;
-    for line in lock.lines().map(str::trim) {
-        if line.starts_with('[') {
-            active = matches!(line, "[[package]]" | "[[patch.unused]]");
-            if active {
-                sections.push((line == "[[patch.unused]]", BTreeMap::new()));
-            }
-        } else if active {
-            if let Some((key, value)) = line.split_once(" = ") {
-                if matches!(key, "name" | "version" | "source") {
-                    // Cargo writes these package identifiers as quoted strings.
-                    sections
-                        .last_mut()
-                        .unwrap()
-                        .1
-                        .insert(key, serde_json::from_str(value)?);
-                }
-            }
-        }
-    }
-    let mut dependencies = Vec::new();
-    let mut unused_patches = Vec::new();
-    for (unused, fields) in sections {
-        if matches!(
-            fields.get("name").map(String::as_str),
-            Some("tantivy" | "tantivy-spatial" | "tantivy-common")
-        ) {
-            let package = json!({
-                "name": fields["name"], "version": fields["version"],
-                "source": fields.get("source").map(String::as_str).unwrap_or("local (no source in lock)"),
-            });
-            if unused {
-                unused_patches.push(package);
-            } else {
-                dependencies.push(package);
-            }
-        }
-    }
-    Ok((dependencies, unused_patches))
-}
-
-fn executable_record() -> Result<Value> {
-    let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"));
-    let (dependencies, unused_patches) = dependency_sources(lock)?;
-    Ok(json!({
-        "sha256": file_sha256(&std::env::current_exe()?)?,
-        "package_version": env!("CARGO_PKG_VERSION"),
-        "cargo_lock_sha256": sha256(lock.as_bytes()),
-        "dependencies": dependencies,
-        "unused_patches": unused_patches,
-    }))
 }
 
 fn run(
@@ -1146,7 +1093,7 @@ version = "0.28.0"
 name = "tantivy-common"
 version = "99.0.0"
 "#;
-        let (dependencies, unused) = dependency_sources(lock).unwrap();
+        let (dependencies, unused) = support::dependency_sources(lock).unwrap();
         assert_eq!(
             dependencies,
             vec![

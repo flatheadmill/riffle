@@ -88,8 +88,6 @@ tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "
 clap = { version = "4", features = ["derive"] }
 common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
 sha2 = "0.10"
-
-[dev-dependencies]
 tempfile = "3"
 
 [patch.crates-io]

@@ -1,31 +1,30 @@
 //! Stream one converted OSM snapshot into an index, or query a completed build.
+#[path = "named_places/ingest.rs"]
+mod ingest;
+#[path = "named_places/protocol.rs"]
+mod protocol;
 #[allow(dead_code)]
 #[path = "distance_bench/support.rs"]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use protocol::RECEIPT;
 use riffle::fuzzy::{self, Fields as FuzzyFields, FOLDED_NAME_TOKENIZER, NAME_TOKENIZER};
 use riffle::query::{QueryParser, QueryPlan};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use support::Result;
 use tantivy::collector::Count;
-use tantivy::indexer::NoMergePolicy;
 use tantivy::schema::{
     Field, IndexRecordOption, OwnedValue, Schema, TextFieldIndexing, TextOptions, Value as _,
     INDEXED, STORED, STRING,
 };
-use tantivy::{Index, IndexWriter, TantivyDocument};
-
-const RECEIPT: &str = "corpus-ingest.json";
-const STREAM: &str = "features.geojsonseq";
+use tantivy::TantivyDocument;
 
 #[derive(Parser)]
 struct Args {
@@ -35,7 +34,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build a fresh index from the directory produced by scripts/geofabrik.py.
+    /// Index the directory produced by scripts/geofabrik.py.
     Build {
         #[arg(long)]
         input: PathBuf,
@@ -46,6 +45,9 @@ enum Command {
         /// Includes the record separator and line feed; no oversized records.
         #[arg(long, default_value_t = 33_554_432)]
         batch_bytes: usize,
+        /// Verify and continue a tagged build using the original executable, corpus and bounds.
+        #[arg(long)]
+        resume: bool,
     },
     /// Parse a Riffle query, optionally restricting and ranking by fuzzy label.
     Search {
@@ -77,7 +79,8 @@ fn main() -> Result<()> {
             dir,
             batch_size,
             batch_bytes,
-        } => build(&input, &dir, batch_size, batch_bytes),
+            resume,
+        } => ingest::build(&input, &dir, batch_size, batch_bytes, resume),
         Command::Search {
             dir,
             query,
@@ -212,13 +215,14 @@ struct Geometry<'a> {
     r#type: &'a str,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Cursor {
     entity: (u8, u64),
     ordinal: u64,
     line: u64,
     labeled: u64,
-    promotion_failures: BTreeMap<&'static str, u64>,
+    promotion_failures: BTreeMap<String, u64>,
 }
 
 impl Cursor {
@@ -304,7 +308,7 @@ impl Cursor {
             if let Some(raw) = tags.get(key) {
                 match raw.parse::<u64>() {
                     Ok(n) if raw.bytes().all(|b| b.is_ascii_digit()) => doc.add_u64(field, n),
-                    _ => *self.promotion_failures.entry(key).or_default() += 1,
+                    _ => *self.promotion_failures.entry(key.to_string()).or_default() += 1,
                 }
             }
         }
@@ -317,126 +321,6 @@ impl Cursor {
         );
         Ok(doc)
     }
-}
-
-#[derive(Default)]
-struct Batch {
-    docs: usize,
-    bytes: usize,
-}
-
-impl Batch {
-    fn commit(
-        &mut self,
-        writer: &mut IndexWriter,
-        index: &Index,
-        log: &mut File,
-        cursor: &Cursor,
-    ) -> Result<()> {
-        if self.docs != 0 {
-            writer.commit()?;
-            writeln!(
-                log,
-                "{}",
-                json!({
-                    "documents": self.docs, "bytes": self.bytes, "through_line": cursor.line,
-                    "through_source_ordinal": cursor.ordinal, "segments": index.searchable_segment_ids()?.len()
-                })
-            )?;
-            *self = Batch::default();
-        }
-        Ok(())
-    }
-}
-
-fn build(input: &Path, dir: &Path, batch_size: usize, batch_bytes: usize) -> Result<()> {
-    if batch_size == 0 || batch_bytes == 0 || batch_bytes == usize::MAX {
-        return Err("invalid batch limits".into());
-    }
-    let manifest = fs::read(input.join("manifest.json"))?;
-    let conversion: Value = serde_json::from_slice(&manifest)?;
-    let source = conversion["source_sha256"]
-        .as_str()
-        .ok_or("missing source hash")?;
-    let expected = conversion["files"][STREAM]
-        .as_str()
-        .ok_or("missing stream hash")?;
-    let dataset = format!("osm:osm-shape-v1:{source}:{expected}");
-    if conversion["policy"] != "osm-shape-v1"
-        || conversion["dataset"] != dataset
-        || source.len() != 64
-        || !source.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err("invalid conversion policy or dataset".into());
-    }
-    let mut reader = BufReader::new(File::open(input.join(STREAM))?);
-    fs::create_dir(dir)?;
-    let mut log = support::create_file(&dir.join("batches.jsonl"))?;
-    let (schema, fields) = schema();
-    let index = riffle::create_opaque_index(dir, schema)?;
-    fuzzy::register_tokenizers(&index);
-    let mut writer: IndexWriter = index.writer_with_num_threads(1, 128_000_000)?;
-    writer.set_merge_policy(Box::new(NoMergePolicy));
-    let mut cursor = Cursor::default();
-    let mut hash = Sha256::new();
-    let mut batch = Batch::default();
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let len = reader
-            .by_ref()
-            .take(batch_bytes as u64 + 1)
-            .read_until(b'\n', &mut buf)?;
-        if len == 0 {
-            break;
-        }
-        let line = cursor.line + 1;
-        if len > batch_bytes {
-            return Err(format!("line {line} exceeds batch byte limit").into());
-        }
-        if buf[0] != 0x1e || buf[len - 1] != b'\n' {
-            return Err(format!("invalid GeoJSONSeq framing on line {line}").into());
-        }
-        if batch.docs == batch_size || len > batch_bytes - batch.bytes {
-            batch.commit(&mut writer, &index, &mut log, &cursor)?;
-        }
-        hash.update(&buf);
-        let feature =
-            serde_json::from_slice(&buf[1..len - 1]).map_err(|e| format!("line {line}: {e}"))?;
-        let doc = cursor
-            .document(feature, fields, &dataset)
-            .map_err(|e| format!("line {line}: {e}"))?;
-        writer.add_document(doc)?;
-        batch.docs += 1;
-        batch.bytes += len;
-    }
-    if format!("{:x}", hash.finalize()) != expected
-        || conversion["counts"]["admitted"] != cursor.line
-    {
-        return Err("conversion digest or count mismatch".into());
-    }
-    batch.commit(&mut writer, &index, &mut log, &cursor)?;
-    log.sync_all()?;
-    writer.wait_merging_threads()?;
-    let searcher = index.reader()?.searcher();
-    if searcher.num_docs() != cursor.line {
-        return Err("committed document count mismatch".into());
-    }
-    let totals = json!({
-        "dataset": dataset, "committed": cursor.line, "labeled": cursor.labeled,
-        "promotion_failures": cursor.promotion_failures, "segments": searcher.segment_readers().len(),
-    });
-    support::write_json(
-        &dir.join(RECEIPT),
-        &json!({
-            "conversion": conversion, "manifest_sha256": support::sha256(&manifest),
-            "batch_size": batch_size, "batch_bytes": batch_bytes, "totals": totals,
-            "batches_sha256": support::file_sha256(&dir.join("batches.jsonl"))?,
-            "segments": support::segments(&searcher),
-        }),
-    )?;
-    println!("{totals}");
-    Ok(())
 }
 
 fn render(doc: &TantivyDocument, fields: Fields, hit: Option<&fuzzy::Hit>) -> Result<Value> {
@@ -483,6 +367,7 @@ fn search(
         return Err("missing completed corpus ingest".into());
     }
     let index = riffle::open_opaque_index(dir)?;
+    protocol::require_complete(dir, index.load_metas()?.payload.as_deref())?;
     let (schema, fields) = schema();
     if index.schema() != schema {
         return Err("unexpected corpus schema".into());
@@ -548,3 +433,7 @@ fn search(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "named_places/recovery_tests.rs"]
+mod recovery_tests;

@@ -1,0 +1,181 @@
+use super::*;
+
+const LIMITS: &[&str] = &["--batch-size", "2"];
+const RESUME: &[&str] = &["--resume", "--batch-size", "2"];
+
+fn merge(dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_merge"))
+        .arg("--dir")
+        .arg(dir)
+        .output()
+        .unwrap()
+}
+
+fn read(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn checkpoint(meta: &Value) -> Value {
+    serde_json::from_str(
+        meta["payload"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("riffle.named-places/1:")
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+// A bad last record prevents the third commit without invalidating the first four rows.
+fn partial(root: &Path, dir: &Path) {
+    stage(root, REPLAY);
+    let stream = root.join("features.geojsonseq");
+    let bytes = fs::read(&stream).unwrap();
+    let mut changed = bytes.clone();
+    changed.insert(bytes.len() - 1, b' ');
+    fs::write(&stream, changed).unwrap();
+    failure(build(dir, LIMITS), "digest or count mismatch");
+    fs::write(stream, bytes).unwrap();
+    let saved = checkpoint(&read(&dir.join("meta.json")));
+    assert_eq!(saved["phase"], "ingesting");
+    assert_eq!(saved["cursor"]["line"], 4);
+}
+
+#[test]
+fn resume_replays_only_the_committed_prefix_then_recreates_eof_evidence() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let dir = root.join("resumed");
+    let clean = root.join("clean");
+    partial(root, &dir);
+    let meta = dir.join("meta.json");
+    let old = fs::read(&meta).unwrap();
+    failure(merge(&dir), "ingest is incomplete");
+    failure(build(&dir, &["--resume"]), "identity mismatch");
+    failure(
+        build(
+            &dir,
+            &["--resume", "--batch-size", "2", "--batch-bytes", "25000"],
+        ),
+        "identity mismatch",
+    );
+    let stream = root.join("features.geojsonseq");
+    let bytes = fs::read(&stream).unwrap();
+    let changed = String::from_utf8(bytes.clone())
+        .unwrap()
+        .replacen("Pine Ridge", "Pine Rigde", 1);
+    fs::write(&stream, changed).unwrap();
+    failure(build(&dir, RESUME), "prefix");
+    fs::write(stream, bytes).unwrap();
+    let log = dir.join("batches.jsonl");
+    fs::write(&log, "garbage").unwrap();
+    {
+        let index = riffle::open_opaque_index(&dir).unwrap();
+        riffle::fuzzy::register_tokenizers(&index);
+        let _writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        failure(build(&dir, RESUME), "lock");
+    }
+    assert_eq!(fs::read(&meta).unwrap(), old);
+    assert_eq!(fs::read(&log).unwrap(), b"garbage");
+
+    records(build(&dir, RESUME));
+    records(build(&clean, LIMITS));
+    assert_eq!(
+        checkpoint(&read(&meta)),
+        checkpoint(&read(&clean.join("meta.json")))
+    );
+    assert_eq!(witnesses(&dir), witnesses(&clean));
+    let ledger = fs::read(&log).unwrap();
+    assert_eq!(ledger, fs::read(clean.join("batches.jsonl")).unwrap());
+    let receipt = dir.join("corpus-ingest.json");
+    let complete = fs::read(&receipt).unwrap();
+    let eof = fs::read(&meta).unwrap();
+    fs::remove_file(&receipt).unwrap();
+    fs::write(dir.join("corpus-ingest.json.partial"), b"old temp").unwrap();
+    fs::remove_file(&log).unwrap();
+    assert!(!merge(&dir).status.success());
+    records(build(&dir, RESUME));
+    assert_eq!(fs::read(&log).unwrap(), ledger);
+    assert_eq!(fs::read(&receipt).unwrap(), complete);
+    fs::write(&log, b"torn ledger").unwrap();
+    records(build(&dir, RESUME));
+    assert_eq!(fs::read(&log).unwrap(), ledger);
+    assert_eq!(fs::read(&meta).unwrap(), eof);
+    fs::write(&receipt, b"{}").unwrap();
+    failure(build(&dir, RESUME), "conflicting");
+    assert_eq!(fs::read(&receipt).unwrap(), b"{}");
+}
+
+#[test]
+fn cursor_is_not_transplantable() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("index");
+    partial(root.path(), &dir);
+    let path = dir.join("meta.json");
+    let original = read(&path);
+    for (field, replacement, reason) in [
+        (
+            "/identity/builder/sha256",
+            json!("different executable"),
+            "identity mismatch",
+        ),
+        (
+            "/identity/schema_sha256",
+            json!("different schema"),
+            "identity mismatch",
+        ),
+        (
+            "/identity/spatial/extensions",
+            json!(["cells"]),
+            "identity mismatch",
+        ),
+        (
+            "/identity/manifest_sha256",
+            json!("different manifest"),
+            "identity mismatch",
+        ),
+        ("/cursor/ordinal", json!(99), "stored source boundary"),
+        ("/cursor/line", json!(5), "document count mismatch"),
+        ("/cursor/labeled", json!(0), "prefix"),
+        ("/byte_end", json!(17), "prefix"),
+        ("/batches_sha256", json!("damaged ledger"), "prefix"),
+    ] {
+        let mut meta = original.clone();
+        let mut saved = checkpoint(&meta);
+        *saved.pointer_mut(field).unwrap() = replacement;
+        meta["payload"] = json!(format!("riffle.named-places/1:{saved}"));
+        fs::write(&path, meta.to_string()).unwrap();
+        failure(build(&dir, RESUME), reason);
+        assert_eq!(read(&path), meta);
+    }
+    let mut meta = original.clone();
+    meta["payload"] = json!("riffle.named-places/2:{}");
+    fs::write(&path, meta.to_string()).unwrap();
+    failure(build(&dir, RESUME), "unsupported");
+    failure(merge(&dir), "unknown");
+    fs::write(&path, original.to_string()).unwrap();
+    // Mutate a live spatial file, not just its claimed identity in the payload.
+    let meta = riffle::open_opaque_index(&dir)
+        .unwrap()
+        .load_metas()
+        .unwrap();
+    let component = dir.join(meta.segments[0].relative_path(
+        tantivy::index::SegmentComponent::Custom("cells".to_string()),
+    ));
+    let good = fs::read(&component).unwrap();
+    let mut damaged = good.clone();
+    damaged[0] ^= 1;
+    fs::write(&component, damaged).unwrap();
+    failure(build(&dir, RESUME), "damaged committed index files");
+    fs::write(component, good).unwrap();
+    records(build(&dir, RESUME));
+
+    // An untagged completed index can be queried and merged, not adopted.
+    let mut legacy = read(&path);
+    legacy.as_object_mut().unwrap().remove("payload");
+    fs::write(&path, legacy.to_string()).unwrap();
+    failure(build(&dir, RESUME), "missing or unsupported");
+    let before = witnesses(&dir);
+    compact(&dir);
+    assert_eq!(witnesses(&dir), before);
+}

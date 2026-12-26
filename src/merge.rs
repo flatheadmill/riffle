@@ -1,6 +1,9 @@
 // Merge segments in an index directory. Segments are merged in groups, repeating
 // until the target segment count is reached.
 
+#[path = "named_places/protocol.rs"]
+mod protocol;
+
 use clap::Parser;
 use riffle::open_index;
 use tantivy::index::SegmentId;
@@ -31,33 +34,34 @@ struct Args {
     threads: usize,
 }
 
-fn main() -> tantivy::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     let index = open_index(&args.dir)?;
     let mut rounds_remaining = args.rounds;
 
     loop {
-        let reader = index.reader()?;
-        let searcher = reader.searcher();
-        let segment_ids: Vec<SegmentId> = searcher
-            .segment_readers()
-            .iter()
-            .map(|s| s.segment_id())
-            .collect();
-        let n = segment_ids.len();
-        eprintln!("{} segments", n);
-
-        if n <= args.target {
+        // An untagged no-op still needs no writer. Re-read the generation under
+        // the writer lock before planning any actual merges.
+        let meta = index.load_metas()?;
+        if meta.segments.len() <= args.target {
+            protocol::require_complete(args.dir.as_ref(), meta.payload.as_deref())?;
+            eprintln!("{} segments", meta.segments.len());
             break;
         }
-        drop(searcher);
-        drop(reader);
-
+        drop(meta);
         let mut writer: IndexWriter =
             index.writer_with_num_threads(args.threads, args.threads * 15_000_000)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
-
+        let meta = index.load_metas()?;
+        protocol::require_complete(args.dir.as_ref(), meta.payload.as_deref())?;
+        let segment_ids: Vec<SegmentId> = meta.segments.iter().map(|s| s.id()).collect();
+        drop(meta);
+        let n = segment_ids.len();
+        eprintln!("{} segments", n);
+        if n <= args.target {
+            break;
+        }
         let mut i = 0;
         let mut merges = Vec::new();
         while i < n {
