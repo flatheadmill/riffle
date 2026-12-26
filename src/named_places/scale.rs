@@ -2,8 +2,13 @@
 //! checkpoint nor a merge seal. All evidence lives outside the index.
 #[path = "scale/observe.rs"]
 mod observe;
+#[path = "scale/oracle.rs"]
+mod oracle;
 #[path = "scale/source.rs"]
 mod source;
+#[cfg(test)]
+#[path = "scale/tests.rs"]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -130,11 +135,13 @@ struct Receipt {
     scan_ns: u64,
     ingest_ns: u64,
     validation_ns: u64,
+    before_ingest: Value,
+    before_validation: Value,
 }
 
 fn binding(source: &source::Source, declaration: &Value) -> Result<String> {
     Ok(format!(
-        "riffle.raddle-scale/1:{}",
+        "riffle.raddle-scale/2:{}",
         support::sha256(&serde_json::to_vec(&(source, declaration))?)
     ))
 }
@@ -156,6 +163,7 @@ fn build(input: &Path, root: &Path, source: source::Source, scan_ns: u64) -> Res
     let dir = root.join("index");
     fs::create_dir(root)?;
     fs::create_dir(&dir)?;
+    let before_ingest = observe::process()?;
     let start = Instant::now();
     let index = riffle::create_index_with_plugins(&dir, schema, plugins(false))?;
     fuzzy::register_tokenizers(&index);
@@ -213,11 +221,14 @@ fn build(input: &Path, root: &Path, source: source::Source, scan_ns: u64) -> Res
     index.directory().sync_directory()?;
     drop(index);
     let ingest_ns = ns(start);
+    let before_validation = observe::process()?;
     let start = Instant::now();
     riffle::composition::validate(&dir, plugins(true))?;
     let validation_ns = ns(start);
     let receipt = Receipt {
         process: observe::process()?,
+        before_ingest,
+        before_validation,
         source,
         declaration,
         segments,
@@ -299,6 +310,9 @@ pub(super) fn run(args: Args) -> Result<()> {
     let receipt: Receipt = serde_json::from_slice(&fs::read(root.join("receipt.json"))?)?;
     if support::file_sha256(&args.input.join("manifest.json"))? != receipt.source.manifest_sha256 {
         return Err("wrong manifest".into());
+    }
+    if !matches!(args.phase, Phase::Replay) && receipt.builder != support::executable_record()? {
+        return Err("use the same executable for all measured phases".into());
     }
     match args.phase {
         Phase::Before => observe::measure(root, &receipt, false),

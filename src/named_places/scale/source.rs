@@ -1,6 +1,6 @@
 //! Independent map scan. Batches are byte ranges of framed source records,
 //! not Tantivy segments. Only the oracle hits and batch ledger survive it.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{support, Feature, Ids, Result};
+use super::{oracle, support, Feature, Ids, Result};
 
 const MANIFEST: &str = "4da9bd55b24269ef3d049f654e47e7857b76503d0a207dd34aae756c0c2e8242";
 const STREAM: &str = "fa99b9ea46bd10bd4e6ca8d544b6175c194a176ecee57dc626467ed3f2242df9";
@@ -38,6 +38,10 @@ pub(super) struct Source {
     pub same: Ids,
     pub separate: Ids,
     pub park_geometry: String,
+    pub keys: BTreeMap<String, u64>,
+    pub poles: usize,
+    pub pole_ids_sha256: String,
+    pub i90: oracle::Suite,
 }
 
 pub(super) fn reader(input: &Path) -> Result<BufReader<File>> {
@@ -63,6 +67,17 @@ pub(super) fn parse(buffer: &[u8]) -> Result<Feature<'_>> {
     Ok(serde_json::from_slice(&buffer[1..buffer.len() - 1])?)
 }
 
+// Stable IDs are unique ASCII osm:<entity> strings without line breaks.
+pub(super) fn ids_digest(mut ids: Vec<String>) -> String {
+    ids.sort_unstable();
+    let mut hash = Sha256::new();
+    for id in ids {
+        hash.update(id.as_bytes());
+        hash.update(b"\n");
+    }
+    format!("{:x}", hash.finalize())
+}
+
 pub(super) fn historical(input: &Path) -> Result<Source> {
     let manifest = fs::read(input.join("manifest.json"))?;
     if support::sha256(&manifest) != MANIFEST {
@@ -75,6 +90,10 @@ pub(super) fn historical(input: &Path) -> Result<Source> {
         || source.separate.len() != 839
     {
         return Err("historical population or school witnesses changed".into());
+    }
+    source.i90.verify()?;
+    if source.keys.len() != 1155 || source.poles == 0 {
+        return Err("historical key census changed".into());
     }
     Ok(source)
 }
@@ -91,9 +110,15 @@ pub(super) fn scan(input: &Path, manifest: &[u8], docs: u64, bytes: u64) -> Resu
         same: Ids::new(),
         separate: Ids::new(),
         park_geometry: String::new(),
+        keys: BTreeMap::new(),
+        poles: 0,
+        pole_ids_sha256: String::new(),
+        i90: oracle::Suite::default(),
     };
     let group = raddle::Group::from_schema(&super::profile()?.0)?;
-    let (mut keys, mut values) = (HashSet::new(), HashSet::new());
+    let mut values = HashSet::new();
+    let mut poles = Vec::new();
+    let mut roads = oracle::Scan::default();
     let (mut key_bytes, mut value_bytes) = (0u64, 0u64);
     let (mut max_rows, mut max_encoded, mut max_decoded) = (0usize, 0usize, 0u64);
     let mut file = reader(input)?;
@@ -123,18 +148,16 @@ pub(super) fn scan(input: &Path, manifest: &[u8], docs: u64, bytes: u64) -> Resu
         if size > bytes {
             return Err("record exceeds batch bytes".into());
         }
-        let tags = feature.properties;
+        let tags = &feature.properties;
         let id = format!("osm:{}", feature.source.entity);
-        let (encoded, decoded) = group.admission_bytes(super::tags(&group, &tags)?)?;
+        let (encoded, decoded) = group.admission_bytes(super::tags(&group, tags)?)?;
         max_rows = max_rows.max(tags.len());
         max_encoded = max_encoded.max(encoded);
         max_decoded = max_decoded.max(decoded);
-        for (key, value) in &tags {
+        for (key, value) in tags {
             key_bytes += key.len() as u64;
             value_bytes += value.len() as u64;
-            if !keys.contains(key) {
-                keys.insert(key.clone());
-            }
+            *source.keys.entry(key.clone()).or_default() += 1;
             if !values.contains(value) {
                 values.insert(value.clone());
             }
@@ -142,7 +165,12 @@ pub(super) fn scan(input: &Path, manifest: &[u8], docs: u64, bytes: u64) -> Resu
         if tags.get("amenity").is_some_and(|v| v == "school") {
             source.same.insert(id.clone());
         }
-        if tags.contains_key("amenity") && tags.values().any(|v| v == "school") {
+        let separate = tags.contains_key("amenity") && tags.values().any(|v| v == "school");
+        roads.add(&feature, &id, separate)?;
+        if tags.get("power").is_some_and(|v| v == "pole") {
+            poles.push(id.clone());
+        }
+        if separate {
             source.separate.insert(id.clone());
         }
         // The independently identified Riverside/James River witness. Keep
@@ -170,7 +198,13 @@ pub(super) fn scan(input: &Path, manifest: &[u8], docs: u64, bytes: u64) -> Resu
     {
         return Err("source stream does not match manifest or lacks the park witness".into());
     }
-    let terms = (keys.len() + values.len()) as u64;
+    if source.keys.values().sum::<u64>() != source.rows {
+        return Err("key census lost rows".into());
+    }
+    source.poles = poles.len();
+    source.pole_ids_sha256 = ids_digest(poles);
+    source.i90 = roads.finish(&source.same, &source.separate);
+    let terms = (source.keys.len() + values.len()) as u64;
     let postings = source.rows * 2;
     let remaining = |n| {
         u64::from(u32::MAX)
@@ -178,7 +212,7 @@ pub(super) fn scan(input: &Path, manifest: &[u8], docs: u64, bytes: u64) -> Resu
             .ok_or("corpus exceeds u32")
     };
     source.census = json!({
-        "distinct_keys":keys.len(),"distinct_values":values.len(),
+        "distinct_keys":source.keys.len(),"distinct_values":values.len(),
         "key_bytes":key_bytes,"value_bytes":value_bytes,"terms":terms,"postings":postings,
         "max_rows":max_rows,"max_encoded_bytes":max_encoded,"max_decoded_cost":max_decoded,
         "encoded_headroom":raddle::MAX_ENCODED_PARENT_BYTES - max_encoded,

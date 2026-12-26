@@ -6,9 +6,11 @@ use std::time::Instant;
 
 use raddle::{Group, GroupReader};
 use riffle::composition::validate;
-use riffle::query::QueryParser;
+use riffle::query::{PlanNode, QueryParser, SpatialExecutor, SpatialRelation};
 use serde_json::{json, Value};
 use tantivy::collector::{Count, DocSetCollector};
+use tantivy::directory::Directory;
+use tantivy::query::Query;
 use tantivy::schema::Value as _;
 use tantivy::{Index, Searcher, TantivyDocument};
 
@@ -19,6 +21,10 @@ use super::{
 const SAME: &str = "tags:$exists(key:amenity AND value:school)";
 const SEPARATE: &str = "tags:$exists(key:amenity) AND tags:$exists(value:school)";
 const MIXED: &str = r#"tags:$exists(key:leisure AND value:park) AND label:$fuzzy("Riversdie Park") AND geometry:$within(200ft, $query(label:$fuzzy("Jmaes River")))"#;
+const I90: &str =
+    r#"shape:line AND tags:$exists(key:highway AND value:motorway) AND route_ref:"I 90""#;
+const FUZZY: &str = r#"label:$fuzzy("Elementray")"#;
+const POWER: &str = "tags:$exists(key:power AND value:pole)";
 const REPEATS: usize = 3;
 const CAP: usize = 10_000;
 
@@ -83,6 +89,26 @@ fn inventory(dir: &Path, index: &Index) -> Result<Value> {
     )
 }
 
+// Count every distinct key on every segment with a single open per segment,
+// not one full bundle validation per key. Not part of a timed query.
+fn check_keys(searcher: &Searcher, source: &source::Source) -> Result<usize> {
+    let key = Group::from_schema(searcher.schema())?.indexed_string_field("key")?;
+    let mut counts = source.keys.clone();
+    for n in counts.values_mut() {
+        *n = 0;
+    }
+    for segment in searcher.segment_readers() {
+        let reader = GroupReader::open(segment)?;
+        for (k, n) in &mut counts {
+            *n += reader.project(&reader.equal(key, k)?)?.len() as u64;
+        }
+    }
+    if counts != source.keys {
+        return Err("source key census mismatch".into());
+    }
+    Ok(counts.len())
+}
+
 // Time only reader construction, then operate on the already-open reader.
 // Do not retain any reader across a later end-to-end query or merge.
 fn groups(searcher: &Searcher, receipt: &Receipt) -> Result<Value> {
@@ -90,6 +116,7 @@ fn groups(searcher: &Searcher, receipt: &Receipt) -> Result<Value> {
     let key = group.indexed_string_field("key")?;
     let value = group.indexed_string_field("value")?;
     let (mut open_ns, mut algebra_ns, mut total, mut same) = (0u64, 0u64, 0u64, 0usize);
+    let (mut power_ns, mut poles) = (0u64, 0usize);
     let mut segments = BTreeMap::new();
     let mut counts = BTreeMap::new();
     for segment in searcher.segment_readers() {
@@ -101,12 +128,19 @@ fn groups(searcher: &Searcher, receipt: &Receipt) -> Result<Value> {
         let values = reader.equal(value, "school")?;
         let matches = reader.project(&keys.intersect(&values)?)?;
         let lookup = ns(start);
+        let start = Instant::now();
+        let power = reader.equal(key, "power")?;
+        let pole = reader.equal(value, "pole")?;
+        let heavy = reader.project(&power.intersect(&pole)?)?;
+        let heavy_ns = ns(start);
+        power_ns += heavy_ns;
+        poles += heavy.len();
         let id = segment.segment_id().uuid_string();
         let rows = u64::from(reader.num_rows());
         segments.insert(
             id.clone(),
             json!({"parents":segment.num_docs(),"rows":rows,
-            "open_ns":elapsed,"algebra_ns":lookup,"school":matches.len()}),
+            "open_ns":elapsed,"algebra_ns":lookup,"school":matches.len(),"power_ns":heavy_ns,"poles":heavy.len()}),
         );
         counts.insert(id, rows);
         total += rows;
@@ -114,7 +148,10 @@ fn groups(searcher: &Searcher, receipt: &Receipt) -> Result<Value> {
         algebra_ns += lookup;
         same += matches.len();
     }
-    if total != receipt.source.rows || same != receipt.source.same.len() {
+    if total != receipt.source.rows
+        || same != receipt.source.same.len()
+        || poles != receipt.source.poles
+    {
         return Err("structural rows or typed same-row population disagree with scan".into());
     }
     if segments.len() > 1 {
@@ -124,7 +161,75 @@ fn groups(searcher: &Searcher, receipt: &Receipt) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"open_ns":open_ns,"algebra_ns":algebra_ns,"rows":total,"segments":segments}))
+    Ok(
+        json!({"open_ns":open_ns,"algebra_ns":algebra_ns,"power_ns":power_ns,"rows":total,"segments":segments}),
+    )
+}
+
+fn verify_ids(
+    searcher: &Searcher,
+    query: &dyn Query,
+    fields: Fields,
+    source: &source::Source,
+    name: &str,
+    expected: &Ids,
+) -> Result<()> {
+    let mut ids = Ids::new();
+    for hit in searcher.search(query, &DocSetCollector)? {
+        let doc: TantivyDocument = searcher.doc(hit)?;
+        let id = doc
+            .get_first(fields.names.identity)
+            .and_then(|v| v.as_str())
+            .ok_or("missing source ID")?;
+        if !ids.insert(id.to_owned()) {
+            return Err("duplicate source ID".into());
+        }
+        if name == "mixed"
+            && doc
+                .get_first(fields.stored_geometry)
+                .and_then(|v| v.as_bytes())
+                != Some(source.park_geometry.as_bytes())
+        {
+            return Err(format!("wrong mixed geometry for {id}").into());
+        }
+    }
+    if &ids != expected {
+        return Err(format!(
+            "{name}: unexpected IDs {:?}, missing {:?}",
+            &ids - expected,
+            expected - &ids
+        )
+        .into());
+    }
+
+    Ok(())
+}
+
+fn sample(
+    searcher: &Searcher,
+    query: &dyn Query,
+    expected: usize,
+    repeats: usize,
+) -> Result<Vec<Value>> {
+    let mut samples = vec![];
+    for _ in 0..repeats {
+        let before = usage()?;
+        let opens = GroupReader::open_count();
+        let start = Instant::now();
+        let count = searcher.search(query, &Count)?;
+        let elapsed = ns(start);
+        let opens = GroupReader::open_count() - opens;
+        let after = usage()?;
+        if count != expected {
+            return Err("warm query changed count".into());
+        }
+        samples.push(
+            json!({"search_ns":elapsed,"opens":opens,"user_us":after.user_us-before.user_us,
+                "sys_us":after.sys_us-before.sys_us}),
+        );
+    }
+
+    Ok(samples)
 }
 
 fn queries(
@@ -135,68 +240,100 @@ fn queries(
 ) -> Result<Value> {
     let mut parser = QueryParser::for_index(searcher.index(), vec![fields.names.canonical]);
     parser.register_fuzzy(fields.names, CAP)?;
-    let excluded = &source.separate - &source.same;
-    let exclusion = format!("{SEPARATE} AND -{SAME}");
-    let parks = Ids::from([source::PARK.to_owned()]);
     let mut results = BTreeMap::new();
+    let road = |distance| format!("geometry:$within({distance}m, $query({I90}))");
+    let schools = &source.i90;
+    let building = "tags:$exists(key:building AND value:school)";
+    let negative = format!("{FUZZY} AND -{SAME}");
+    let amenity = format!("{FUZZY} AND {SAME}");
     for (name, text, expected) in [
-        ("same", SAME, &source.same),
-        ("separate", SEPARATE, &source.separate),
-        ("exclusion", exclusion.as_str(), &excluded),
-        ("mixed", MIXED, &parks),
+        ("same", SAME.into(), source.same.clone()),
+        ("separate", SEPARATE.into(), source.separate.clone()),
+        (
+            "exclusion",
+            format!("{SEPARATE} AND -{SAME}"),
+            &source.separate - &source.same,
+        ),
+        ("mixed", MIXED.into(), Ids::from([source::PARK.to_owned()])),
+        ("i90", I90.into(), schools.ways.clone()),
+        ("elementray", FUZZY.into(), schools.fuzzy.clone()),
+        (
+            "same_450",
+            format!("{SAME} AND {}", road(450)),
+            schools.same.ids(),
+        ),
+        (
+            "separate_450",
+            format!("{SEPARATE} AND {}", road(450)),
+            schools.separate.ids(),
+        ),
+        ("amenity_640", amenity, schools.amenity.ids()),
+        (
+            "building_640",
+            format!("{FUZZY} AND {building}"),
+            schools.building.ids(),
+        ),
+        ("excluded_640", negative, schools.excluded.ids()),
+        ("all_640", FUZZY.into(), schools.all.ids()),
     ] {
-        let query = parser.parse_query(text)?;
-        // This untimed pass primes the query and compares the full ID set.
-        let mut ids = Ids::new();
-        for hit in searcher.search(&*query, &DocSetCollector)? {
-            let doc: TantivyDocument = searcher.doc(hit)?;
-            let id = doc
-                .get_first(fields.names.identity)
-                .and_then(|v| v.as_str())
-                .ok_or("missing source ID")?;
-            if !ids.insert(id.to_owned()) {
-                return Err("duplicate source ID".into());
-            }
-            if name == "mixed"
-                && doc
-                    .get_first(fields.stored_geometry)
-                    .and_then(|v| v.as_bytes())
-                    != Some(source.park_geometry.as_bytes())
-            {
-                return Err(format!("wrong mixed geometry for {id}").into());
-            }
-        }
-        if &ids != expected {
-            return Err(format!(
-                "{name}: unexpected IDs {:?}, missing {:?}",
-                &ids - expected,
-                expected - &ids
-            )
-            .into());
-        }
-        let mut samples = vec![];
-        for _ in 0..repeats {
-            let before = usage()?;
-            let opens = GroupReader::open_count();
-            let start = Instant::now();
-            let count = searcher.search(&*query, &Count)?;
-            let elapsed = ns(start);
-            let opens = GroupReader::open_count() - opens;
-            let after = usage()?;
-            if count != expected.len() {
-                return Err("warm query changed count".into());
-            }
-            samples.push(
-                json!({"search_ns":elapsed,"opens":opens,"user_us":after.user_us-before.user_us,
-                "sys_us":after.sys_us-before.sys_us}),
-            );
-        }
-        eprintln!("{name} {} hits, {}", ids.len(), json!(samples));
+        // The planner extracts root fuzzy before pushing down spatial
+        // filters. Give all four partition controls the same typed join;
+        // the two without a positive row scope would otherwise probe every
+        // geometry. The entire statewide fuzzy population is checked above.
+        let typed = name.ends_with("_640");
+        let query = if typed {
+            Box::new(SpatialExecutor::new(PlanNode::Join {
+                field: fields.geometry,
+                outer: Box::new(PlanNode::Query(parser.parse_query(&text)?)),
+                inner: Box::new(PlanNode::Query(parser.parse_query(I90)?)),
+                relation: SpatialRelation::Near(640. / 6_371_000.),
+            })) as Box<dyn Query>
+        } else {
+            parser.parse_query(&text)?
+        };
+        let text = if typed {
+            format!("typed near(640m, outer={text}, inner={I90})")
+        } else {
+            text
+        };
+        verify_ids(searcher, &*query, fields, source, name, &expected)?;
+        let samples = sample(searcher, &*query, expected.len(), repeats)?;
+        eprintln!("{name} {} hits, {}", expected.len(), json!(samples));
         results.insert(
             name,
-            json!({"query":text,"count":ids.len(),"ids":ids,"samples":samples}),
+            json!({"query":text,"typed_outer":typed,"count":expected.len(),"ids":expected,"samples":samples}),
         );
     }
+    let power = parser.parse_query(POWER)?;
+    if searcher.search(&*power, &Count)? != source.poles {
+        return Err("power pair count mismatch".into());
+    }
+    let samples = sample(searcher, &*power, source.poles, repeats)?;
+    // Fetch in document order, outside query timers. Don't put hundreds of
+    // thousands of strings in each of the three receipts.
+    let mut hits: Vec<_> = searcher
+        .search(&*power, &DocSetCollector)?
+        .into_iter()
+        .collect();
+    hits.sort_unstable();
+    let mut ids = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let doc: TantivyDocument = searcher.doc(hit)?;
+        ids.push(
+            doc.get_first(fields.names.identity)
+                .and_then(|v| v.as_str())
+                .ok_or("missing source ID")?
+                .to_owned(),
+        );
+    }
+    let digest = source::ids_digest(ids);
+    if digest != source.pole_ids_sha256 {
+        return Err("power=pole IDs disagree with source".into());
+    }
+    results.insert(
+        "power",
+        json!({"query":POWER,"count":source.poles,"ids_sha256":digest,"samples":samples}),
+    );
     Ok(json!(results))
 }
 
@@ -215,8 +352,9 @@ fn check_previous(root: &Path, file: &str, previous: &str) -> Result<Value> {
 fn publish(root: &Path, file: &str, previous: &str, mut record: Value) -> Result<()> {
     record["previous_sha256"] = json!(support::file_sha256(&root.join(previous))?);
     record["process"] = process()?;
+    support::write_json(&root.join(file), &record)?;
     println!("{}", json!({"evidence":file,"process":record["process"]}));
-    support::write_json(&root.join(file), &record)
+    Ok(())
 }
 
 pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()> {
@@ -228,12 +366,12 @@ pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()>
     };
     // Prime all files, then time full closed-directory validation and a
     // separate checksum pass on the proven active/managed intersection.
-    validate(&dir, plugins(after))?;
+    validate(&dir, plugins(false))?;
     let start = Instant::now();
-    validate(&dir, plugins(!after))?;
+    validate(&dir, plugins(true))?;
     let validation_ns = ns(start);
     let start = Instant::now();
-    let index = open(&dir, receipt, !after, after)?;
+    let index = open(&dir, receipt, true, after)?;
     let searcher = index.reader()?.searcher();
     let open_ns = ns(start);
     let files = inventory(&dir, &index)?;
@@ -245,23 +383,38 @@ pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()>
         return Err("failed checksum pass".into());
     }
     let checksum_ns = ns(start);
+    let checked_keys = check_keys(&searcher, &receipt.source)?;
     groups(&searcher, receipt)?;
     let samples = (0..REPEATS)
         .map(|_| groups(&searcher, receipt))
         .collect::<Result<Vec<_>>>()?;
-    let queries = queries(&searcher, profile()?.1, &receipt.source, REPEATS)?;
+    let warm = queries(&searcher, profile()?.1, &receipt.source, REPEATS)?;
+    drop(searcher);
+    drop(index);
+    // Both layouts time the same declaration. Cross-check the full sets
+    // under reversed registration outside the timed passes.
+    let reverse = open(&dir, receipt, false, after)?;
+    queries(
+        &reverse.reader()?.searcher(),
+        profile()?.1,
+        &receipt.source,
+        0,
+    )?;
     publish(
         root,
         name,
         previous,
-        json!({"raddle_first":!after,"inventory":files,
+        json!({"raddle_first":true,"checked_keys":checked_keys,"inventory":files,
         "index_open_ns":open_ns,"validation_ns":validation_ns,"checksum_ns":checksum_ns,
-        "warm_groups":samples,"warm_queries":queries,"max_candidates":CAP}),
+        "warm_groups":samples,"warm_queries":warm,"reverse_verified":true,"max_candidates":CAP}),
     )
 }
 
 pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
     let dir = root.join("index");
+    if root.join("merge.json").try_exists()? || root.join("after.json").try_exists()? {
+        return Err("output evidence already exists".into());
+    }
     let before = check_previous(root, "before.json", "receipt.json")?;
     validate(&dir, plugins(true))?;
     let index = open(&dir, receipt, false, false)?;
@@ -272,6 +425,7 @@ pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
     let mut retired = index.directory().list_managed_files();
     retired.remove(Path::new("meta.json"));
     let ids = index.searchable_segment_ids()?;
+    let before_merge = process()?;
     let start = Instant::now();
     writer.merge(&ids).wait()?;
     let merge_ns = ns(start);
@@ -283,6 +437,8 @@ pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
     }
     // A trailing commit would clear the source binding in the payload.
     writer.wait_merging_threads()?;
+    index.directory().sync_directory()?;
+    let before_validation = process()?;
     drop(index);
     validate(&dir, plugins(false))?;
     let merged = open(&dir, receipt, true, true)?;
@@ -297,7 +453,7 @@ pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
         root,
         "merge.json",
         "before.json",
-        json!({"merge_ns":merge_ns,"collect_ns":collect_ns,
+        json!({"merge_ns":merge_ns,"collect_ns":collect_ns,"before_merge":before_merge,"before_final_validation":before_validation,
         "retired":retired.len(),"explicit_gc_deleted":gc.deleted_files.len(),"gc_failures":0,
         "after":inventory(&dir,&merged)?}),
     )
@@ -311,22 +467,38 @@ pub(super) fn replay(root: &Path, receipt: &Receipt) -> Result<()> {
     let before = check_previous(root, "before.json", "receipt.json")?;
     let merge = check_previous(root, "merge.json", "before.json")?;
     let after = check_previous(root, "after.json", "merge.json")?;
-    if actual != after["inventory"]
+    let initial: super::Population = receipt
+        .segments
+        .iter()
+        .flat_map(|batch| batch.clone())
+        .collect();
+    if before["inventory"]["segments"] != json!(initial)
+        || merge["retired"] != before["inventory"]["component_files"]
+        || merge["gc_failures"] != 0
+        || actual != after["inventory"]
         || actual != merge["after"]
         || before["inventory"]["meta_sha256"] != receipt.meta_sha256
     {
         return Err("receipt replay inventory mismatch".into());
     }
-    let current = queries(
-        &index.reader()?.searcher(),
-        profile()?.1,
-        &receipt.source,
-        0,
-    )?;
+    let searcher = index.reader()?.searcher();
+    check_keys(&searcher, &receipt.source)?;
+    groups(&searcher, receipt)?;
+    let current = queries(&searcher, profile()?.1, &receipt.source, 0)?;
     for (key, result) in current.as_object().ok_or("missing replay queries")? {
         for phase in [&before, &after] {
             let saved = &phase["warm_queries"][key];
-            if saved["query"] != result["query"] || saved["ids"] != result["ids"] {
+            if saved["query"] != result["query"]
+                || saved["ids"] != result["ids"]
+                || saved["count"] != result["count"]
+                || saved["ids_sha256"] != result["ids_sha256"]
+                || phase["checked_keys"] != receipt.source.keys.len()
+                || phase["reverse_verified"] != true
+                || phase["max_candidates"] != CAP
+                || saved["samples"]
+                    .as_array()
+                    .is_none_or(|s| s.len() != REPEATS)
+            {
                 return Err("receipt replay query mismatch".into());
             }
         }
