@@ -25,6 +25,23 @@ pub(super) struct Term<'a> {
     pub posting_len: u32,
 }
 
+#[cfg(feature = "measure")]
+pub(super) static VALIDATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "measure")]
+pub(super) static LEGACY_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// All five extensions resolve to this one private, reader-owned state.
+pub(super) struct ValidatedGroup(pub Bundle);
+
+impl ValidatedGroup {
+    pub fn retained(segment: &SegmentReader) -> tantivy::Result<&Bundle> {
+        segment
+            .plugin_reader::<Self>(EXTENSIONS[0])?
+            .map(|state| &state.0)
+            .ok_or_else(|| invalid("missing registered Raddle reader").into())
+    }
+}
+
 /// Immutable structural data. The OwnedBytes retain mmap-backed storage without copying arrays.
 /// Opening validates the whole bundle, including the redundant ownership and posting relation.
 pub(super) struct Bundle {
@@ -37,7 +54,9 @@ pub(super) struct Bundle {
 }
 
 impl Bundle {
-    pub fn open(reader: &SegmentReader) -> tantivy::Result<Self> {
+    fn open_unregistered(reader: &SegmentReader) -> tantivy::Result<Self> {
+        #[cfg(feature = "measure")]
+        LEGACY_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let schema = GroupSchema::from_schema(reader.schema())?;
         let mut files = Vec::with_capacity(5);
         for extension in EXTENSIONS {
@@ -61,6 +80,8 @@ impl Bundle {
         parents: u32,
         files: [OwnedBytes; 5],
     ) -> io::Result<Self> {
+        #[cfg(feature = "measure")]
+        VALIDATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let rows = u32_at(&files[0], 20)?;
         let header = Header::new(&schema, segment, parents, rows);
         for (component, file) in files.iter().enumerate() {
@@ -368,8 +389,25 @@ impl RowSource for Bundle {
     }
 }
 
+// Only a read-only index without a registered owner needs a private copy.
+pub(super) enum BundleRef<'s> {
+    Retained(&'s Bundle),
+    Unregistered(Box<Bundle>),
+}
+
+impl std::ops::Deref for BundleRef<'_> {
+    type Target = Bundle;
+
+    fn deref(&self) -> &Bundle {
+        match self {
+            Self::Retained(bundle) => bundle,
+            Self::Unregistered(bundle) => bundle,
+        }
+    }
+}
+
 pub(super) struct Reader<'s> {
-    pub bundle: Bundle,
+    pub bundle: BundleRef<'s>,
     pub segment: &'s SegmentReader,
 }
 
@@ -380,7 +418,17 @@ pub(super) struct Matches<'a, 's> {
 
 impl<'s> Reader<'s> {
     pub fn open(segment: &'s SegmentReader) -> tantivy::Result<Self> {
-        let bundle = Bundle::open(segment)?;
+        let registered = segment.index().custom_plugins().iter().any(|plugin| {
+            plugin
+                .extensions()
+                .iter()
+                .any(|ext| EXTENSIONS.contains(ext))
+        });
+        let bundle = if registered {
+            BundleRef::Retained(ValidatedGroup::retained(segment)?)
+        } else {
+            BundleRef::Unregistered(Box::new(Bundle::open_unregistered(segment)?))
+        };
         Ok(Self { bundle, segment })
     }
 

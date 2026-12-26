@@ -134,7 +134,7 @@ pub(super) struct FlushEntry<'a> {
 pub(super) enum Terms<'a> {
     Flush(&'a [FlushEntry<'a>]),
     Merged {
-        sources: &'a [Bundle],
+        sources: &'a [&'a Bundle],
         bases: &'a [Vec<Option<u32>>],
     },
 }
@@ -204,7 +204,7 @@ struct PostingCursor {
 }
 
 struct PostingMerge<'a> {
-    sources: &'a [Bundle],
+    sources: &'a [&'a Bundle],
     bases: &'a [Vec<Option<u32>>],
     cursors: Vec<PostingCursor>,
     heap: BinaryHeap<Reverse<(u32, usize)>>,
@@ -214,7 +214,7 @@ struct PostingMerge<'a> {
 
 impl<'a> PostingMerge<'a> {
     fn new(
-        sources: &'a [Bundle],
+        sources: &'a [&'a Bundle],
         bases: &'a [Vec<Option<u32>>],
         cursors: Vec<PostingCursor>,
     ) -> io::Result<Self> {

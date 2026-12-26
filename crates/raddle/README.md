@@ -83,14 +83,25 @@ spatial/Raddle index must start with both plugins; an existing spatial-only
 index cannot gain Raddle by registration alone. Riffle's existing spatial-only
 helpers retain that contract. The combined S2 test lives in Riffle's root
 `tests/raddle_spatial.rs`, with no dependency from this crate back to Riffle.
-Read-only `GroupReader` decoding validates the files without requiring a writer
-registration.
+Registered readers pin all five components during segment capture and validate
+the bundle once before publishing the reader, outside the metadata lock.
+Reader clones share it. Each `GroupReader::open` borrows that structure but
+retains its own row domain and the supplied segment's alive snapshot. Merge
+borrows full source bundles and uses the engine's document mapping, not a
+query's live rows. A missing or incompatible registered state is an error.
+
+Read-only decoding **without** registration remains available: each open
+reads and validates the files by name. Only a registered reader can rely
+on the captured files after collection. Mappings may keep storage allocated
+after the corresponding paths are unlinked.
 
 The experimental uncompressed v0 format keeps `rpar`, `rowp`, `rcol`, `rterm`
 and `rpost`, the `raddle-experiment-v0` type name and the accepted schema digest.
-Reopen validates all bytes and posting/column relationships, so its cost scales
-with the inspected data. Merge replays the public parent schedule and stores
-one target base per source parent; it does not allocate a global observation
+Opening a new segment reader validates all bytes and posting/column relationships.
+Reloading an index currently reconstructs every reader, even for unchanged
+segments, so its cost scales with the full data. Merge replays the public
+parent schedule and stores one target base per source parent; it does not
+allocate a global observation
 permutation. Instrumentation aggregates writer-local peaks at flush rather than
 locking shared statistics on each document.
 

@@ -561,12 +561,12 @@ fn count_and_offset_overflow_and_nonmonotone_merge_fail() -> tantivy::Result<()>
         tantivy::DocAddress::new(0, 2),
         tantivy::DocAddress::new(0, 1),
     ];
-    assert!(Plan::new(vec![&reader.bundle], &backwards, true).is_err());
+    assert!(Plan::new(vec![&*reader.bundle], &backwards, true).is_err());
     let duplicate = [
         tantivy::DocAddress::new(0, 1),
         tantivy::DocAddress::new(0, 1),
     ];
-    assert!(Plan::new(vec![&reader.bundle], &duplicate, false).is_err());
+    assert!(Plan::new(vec![&*reader.bundle], &duplicate, false).is_err());
     Ok(())
 }
 
@@ -838,15 +838,70 @@ fn reopened_group_preserves_component_data() -> tantivy::Result<()> {
     ))?;
     writer.commit()?;
     drop(writer);
-    let mut reopened = Index::open(directory)?;
-    Reader::open(&tantivy::SegmentReader::open(
-        &reopened.searchable_segments()?.remove(0),
-    )?)?;
+    let mut reopened = Index::open(directory.clone())?;
+    let raw = reopened.reader()?.searcher();
+    let a = Reader::open(raw.segment_reader(0))?;
+    let b = Reader::open(raw.segment_reader(0))?;
+    assert!(!std::ptr::eq(&*a.bundle, &*b.bundle));
+
     reopened.register_plugin(Arc::new(Plugin::new(&schema())?));
-    Reader::open(&tantivy::SegmentReader::open(
-        &reopened.searchable_segments()?.remove(0),
-    )?)?;
+    let searcher = reopened.reader()?.searcher();
+    let segment = searcher.segment_reader(0);
+    let cloned = segment.clone();
+    let first = Reader::open(segment)?;
+    let second = Reader::open(&cloned)?;
+    assert!(std::ptr::eq(&*first.bundle, &*second.bundle));
+    for ext in super::format::EXTENSIONS {
+        let retained = segment
+            .plugin_reader::<super::reader::ValidatedGroup>(ext)?
+            .unwrap();
+        assert!(std::ptr::eq(&*first.bundle, &retained.0));
+    }
+    let other = Reader::open(segment)?;
+    assert!(other.project(&first.all()).is_err());
+    assert!(first.all().intersect(&other.all()).is_err());
+    assert_eq!(first.project(&first.all())?, [0]);
+
+    // A registered but incompatible owner must not silently use the decoder above.
+    for wrong_type in [false, true] {
+        let mut wrong = Index::open(directory.clone())?;
+        wrong.register_plugin(Arc::new(IncompatibleOwner(wrong_type)));
+        let searcher = wrong.reader()?.searcher();
+        assert!(Reader::open(searcher.segment_reader(0)).is_err());
+    }
     Ok(())
+}
+
+struct IncompatibleOwner(bool);
+
+impl tantivy::SegmentPlugin for IncompatibleOwner {
+    fn extensions(&self) -> &[&str] {
+        &super::format::EXTENSIONS
+    }
+
+    fn capture_reader(
+        &self,
+        ctx: &mut tantivy::PluginReaderContext<'_>,
+    ) -> tantivy::Result<Option<tantivy::PendingPluginReader>> {
+        if !self.0 {
+            return Ok(None);
+        }
+        for ext in self.extensions() {
+            ctx.open_read(ext)?;
+        }
+        Ok(Some(Box::new(|| Ok(Arc::new(())))))
+    }
+
+    fn create_writer(
+        &self,
+        _: &tantivy::PluginWriterContext,
+    ) -> tantivy::Result<Box<dyn tantivy::PluginWriter>> {
+        unreachable!()
+    }
+
+    fn merge(&self, _: tantivy::PluginMergeContext) -> tantivy::Result<()> {
+        unreachable!()
+    }
 }
 
 /// Separate build and merge processes make the measured process RSS attributable to one phase.

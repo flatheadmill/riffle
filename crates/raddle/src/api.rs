@@ -233,8 +233,20 @@ impl<'s> GroupReader<'s> {
         OPENS.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Validates all five files against this segment's schema, identity and structural counts.
-    /// No writer registration is needed for decoding. The supplied snapshot is never reopened.
+    /// Process-wide structural validation attempts, including merge and unregistered decoding.
+    #[cfg(feature = "measure")]
+    pub fn validation_count() -> u64 {
+        reader::VALIDATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Process-wide uncached group opens without a registered plugin.
+    #[cfg(feature = "measure")]
+    pub fn legacy_open_count() -> u64 {
+        reader::LEGACY_OPENS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Borrow this segment reader's validated group and apply its own alive snapshot.
+    /// Without a registered owner this instead reads and validates the five files by name.
     pub fn open(segment: &'s SegmentReader) -> tantivy::Result<Self> {
         #[cfg(feature = "measure")]
         OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

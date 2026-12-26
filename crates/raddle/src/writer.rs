@@ -6,14 +6,17 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tantivy::indexer::doc_id_mapping::DocIdMapping;
-use tantivy::plugin::{PluginMergeContext, PluginWriter, PluginWriterContext, SegmentPlugin};
+use tantivy::plugin::{
+    PendingPluginReader, PluginMergeContext, PluginReaderContext, PluginWriter,
+    PluginWriterContext, SegmentPlugin,
+};
 use tantivy::schema::document::{ErasedDocument, ErasedValue};
 use tantivy::schema::Schema;
 use tantivy::{DocAddress, Segment};
 
 use super::format::*;
 use super::merge::{FlushEntry, Plan, Terms};
-use super::reader::{Bundle, Column};
+use super::reader::{Bundle, Column, ValidatedGroup};
 use super::schema::Kind;
 use super::{invalid, Cell, GroupSchema, MemoryStats, RowSource};
 
@@ -124,6 +127,28 @@ impl SegmentPlugin for Plugin {
     fn extensions(&self) -> &[&str] {
         &EXTENSIONS
     }
+
+    fn capture_reader(
+        &self,
+        ctx: &mut PluginReaderContext<'_>,
+    ) -> tantivy::Result<Option<PendingPluginReader>> {
+        let schema = self.schema(&ctx.schema())?;
+        let id = ctx.segment_id();
+        let parents = ctx.max_doc();
+        let files = EXTENSIONS
+            .iter()
+            .map(|ext| ctx.open_read(ext))
+            .collect::<tantivy::Result<Vec<_>>>()?;
+        Ok(Some(Box::new(move || {
+            let bytes = files
+                .iter()
+                .map(|file| file.read_bytes())
+                .collect::<io::Result<Vec<_>>>()?;
+            let bundle = Bundle::from_bytes(schema, id, parents, bytes.try_into().unwrap())?;
+            Ok(Arc::new(ValidatedGroup(bundle)))
+        })))
+    }
+
     fn create_writer(&self, ctx: &PluginWriterContext) -> tantivy::Result<Box<dyn PluginWriter>> {
         Ok(Box::new(Writer {
             schema: self.schema(&ctx.segment.schema())?,
@@ -140,7 +165,7 @@ impl SegmentPlugin for Plugin {
         let sources = ctx
             .readers
             .iter()
-            .map(Bundle::open)
+            .map(ValidatedGroup::retained)
             .collect::<tantivy::Result<Vec<_>>>()?;
         if sources
             .iter()
@@ -151,7 +176,7 @@ impl SegmentPlugin for Plugin {
         let plan = Plan::merged(
             sources
                 .iter()
-                .map(|source| source as &dyn RowSource)
+                .map(|&source| source as &dyn RowSource)
                 .collect(),
             ctx.doc_id_mapping,
         )?;
@@ -159,16 +184,10 @@ impl SegmentPlugin for Plugin {
             sources: &sources,
             bases: &plan.bases,
         };
-        // Accounted crate-owned state. The engine schedule's logical bytes and mapped files
-        // are separate; the public API cannot observe the engine Vec's spare capacity.
+        // Count the borrowed source table, not the segments' retained bundles, columns
+        // or schemas. The engine schedule and mapped source bytes are reported separately.
         let scratch = plan.memory_bytes()
-            + sources.capacity() * size_of::<Bundle>()
-            + sources
-                .iter()
-                .map(|source| {
-                    source.columns.capacity() * size_of::<Column>() + source.schema.memory_bytes()
-                })
-                .sum::<usize>()
+            + sources.capacity() * size_of::<&Bundle>()
             + sources.len() * 128
             + schema.fields.len() * size_of::<Column>()
             + 2 * 8192
