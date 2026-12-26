@@ -79,13 +79,15 @@ path = "tests/plane_relations.rs"
 distance-sport = []
 # Experimental ordinary forward-near policy. No diagnostic scope, no change to All.
 occupied-first = []
+# Same Occupied First policy, but defer complete containment until the walk misses.
+occupied-walk-first = ["occupied-first"]
 
 [dependencies]
 query-grammar = { package = "riffle-query-grammar", path = "query-grammar" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tantivy = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
-tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "dd585cd7ba1b9bc3428870068f059eeae0c21cac" }
+tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "f2ac7023e8298199af5313eb940e8383ad9565e1" }
 clap = { version = "4", features = ["derive"] }
 common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
 sha2 = "0.10"

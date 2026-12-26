@@ -1253,7 +1253,7 @@ dependencies = [
 [[package]]
 name = "tantivy-spatial"
 version = "0.27.0"
-source = "git+https://github.com/flatheadmill/tantivy.git?rev=dd585cd7ba1b9bc3428870068f059eeae0c21cac#dd585cd7ba1b9bc3428870068f059eeae0c21cac"
+source = "git+https://github.com/flatheadmill/tantivy.git?rev=f2ac7023e8298199af5313eb940e8383ad9565e1#f2ac7023e8298199af5313eb940e8383ad9565e1"
 dependencies = [
  "num-bigint",
  "num-rational",

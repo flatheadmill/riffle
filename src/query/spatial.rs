@@ -355,12 +355,16 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
                             )));
                         }
                         if cfg!(feature = "occupied-first") && S::DIMENSIONS == 3 && *radius > 0.0 {
-                            Distance::any_within_with_walk(
+                            let query = Distance::any_within_with_walk(
                                 set,
                                 *radius,
                                 options,
                                 tantivy_spatial::distance::DistanceWalk::Occupied,
-                            )
+                            );
+                            #[cfg(feature = "occupied-walk-first")]
+                            return Ok(Box::new(PreparedQuery::DeferredFirst(query)));
+                            #[cfg(not(feature = "occupied-walk-first"))]
+                            query
                         } else {
                             Distance::any_within(set, *radius, options)
                         }
@@ -416,6 +420,8 @@ pub(crate) enum PreparedQuery<S: Surface> {
     Contains(Contains<S>),
     Within(Within<S>),
     Distance(Distance<S>),
+    #[cfg(feature = "occupied-walk-first")]
+    DeferredFirst(Distance<S>),
     Plane(PlaneQuery, Predicate, bool),
 }
 
@@ -449,6 +455,10 @@ impl<S: Surface + 'static> PreparedSpatialQuery for PreparedQuery<S> {
             Self::Contains(query) => query.search(&cells, filter, &mut edges, max_doc),
             Self::Within(query) => query.search(&cells, filter, &mut edges, max_doc),
             Self::Distance(query) => query.search(&cells, filter, &mut edges, max_doc),
+            #[cfg(feature = "occupied-walk-first")]
+            Self::DeferredFirst(query) => {
+                query.search_occupied_first_walk(&cells, filter, &mut edges, max_doc)
+            }
             Self::Plane(query, predicate, first_only) => {
                 query.search(&cells, filter, &edges, max_doc, *predicate, *first_only)
             }
