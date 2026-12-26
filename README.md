@@ -30,8 +30,10 @@ twelve search replies byte for byte.
 On a Raddle group, `tags:$exists(key:amenity AND value:school)` requires
 both values in **one row**. Two `$exists` calls can match different rows.
 See [exact same-row membership](docs/exists.md) for the typed API and
-combined Raddle/S2 fixture. The named-places `tags` field is ordinary JSON,
-not a Raddle group.
+combined Raddle/S2 fixture. The quickstart's `tags` field is ordinary JSON.
+The separate [South Dakota scale experiment](docs/raddle-scale.md) indexes
+all 2,531,010 properties as Raddle rows and measures validation, group open,
+row matching and mixed queries before and after compaction.
 
 ## Dependencies
 
