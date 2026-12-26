@@ -77,6 +77,8 @@ path = "tests/plane_relations.rs"
 
 [features]
 distance-sport = []
+# Experimental ordinary forward-near policy. No diagnostic scope, no change to All.
+occupied-first = []
 
 [dependencies]
 query-grammar = { package = "riffle-query-grammar", path = "query-grammar" }

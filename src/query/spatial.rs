@@ -354,7 +354,16 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
                                 },
                             )));
                         }
-                        Distance::any_within(set, *radius, options)
+                        if cfg!(feature = "occupied-first") && S::DIMENSIONS == 3 && *radius > 0.0 {
+                            Distance::any_within_with_walk(
+                                set,
+                                *radius,
+                                options,
+                                tantivy_spatial::distance::DistanceWalk::Occupied,
+                            )
+                        } else {
+                            Distance::any_within(set, *radius, options)
+                        }
                     }
                     JoinHits::All => Distance::new(set, *radius, options),
                 })
