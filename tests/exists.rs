@@ -25,8 +25,15 @@ fn schema() -> tantivy::Result<Schema> {
 }
 
 #[test]
-fn resolution_has_no_parent_or_default_group_fallback() -> tantivy::Result<()> {
+fn empty_index_rejects_invalid_groups_and_children_at_resolution() -> tantivy::Result<()> {
     let schema = schema()?;
+    let index = Index::builder()
+        .schema(schema.clone())
+        .register_plugin(riffle::spatial_plugin())
+        .register_plugin(Arc::new(RaddlePlugin::new(&schema)?))
+        .create_in_ram()?;
+    let searcher = index.reader()?.searcher();
+    assert!(searcher.segment_readers().is_empty());
     for name in ["", "missing", "parent", "geometry"] {
         assert!(ExistsPlan::resolve(&schema, name, [Row::equal("crop", "red")]).is_err());
     }
@@ -55,6 +62,7 @@ fn resolution_has_no_parent_or_default_group_fallback() -> tantivy::Result<()> {
         Row::u64_range("year", 0, u64::MAX),
     ];
     let plan = ExistsPlan::resolve(&schema, "history", predicates.clone())?;
+    assert_eq!(searcher.search(&plan, &Count)?, 0);
     assert_eq!(plan.group(), "history");
     assert_eq!(plan.predicates().collect::<Vec<_>>(), predicates);
     assert!(plan

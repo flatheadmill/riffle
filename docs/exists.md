@@ -89,9 +89,9 @@ estimates of query latency; the query opens its own readers.
 ## v0 boundary
 
 The [Raddle leaf](../crates/raddle/README.md) owns row transport, schema
-validation, typed handles, file validation and row operations. Its current
-`Group` does not expose the group field or an indexed-string resolver.
-Riffle checks the public Tantivy custom-field type and child `indexed`
-flag during resolution, instead of discovering a bad equality only when
-a first segment is opened. Those are the two v0-specific metadata checks.
+validation, typed handles, file validation and row operations. Riffle compares
+`Group::field()` with the requested schema field and resolves equality with
+`Group::indexed_string_field`. Neither check needs a segment or knowledge of
+v0 custom-field metadata. Ingestion can still use `Group::string_field` for
+unindexed strings, which `GroupReader::equal` rejects.
 The adapter never decodes Raddle file bytes or interprets row IDs.

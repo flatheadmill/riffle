@@ -9,7 +9,7 @@ use raddle::{Group, GroupReader, RowMatches, StringField, U64Field};
 use tantivy::query::{
     BitSetDocSet, ConstScorer, EnableScoring, Explanation, Query, Scorer, Weight,
 };
-use tantivy::schema::{FieldType, Schema};
+use tantivy::schema::Schema;
 use tantivy::{DocId, Score, SegmentReader, TantivyError};
 
 /// A local predicate, never a parent field or a reference to another scope.
@@ -86,9 +86,6 @@ impl Leaf {
     }
 }
 
-/// Raddle v0 validates the definition and resolves typed handles, but Group
-/// does not expose its field or the indexed flag. Check just those two facts
-/// in the public custom-field metadata, even on an index with no segments.
 fn resolve_leaves(
     schema: &Schema,
     name: &str,
@@ -96,30 +93,17 @@ fn resolve_leaves(
 ) -> tantivy::Result<Vec<Leaf>> {
     let invalid =
         |why: &str| TantivyError::InvalidArgument(format!("exists group {name:?}: {why}"));
-    let field = schema.get_field(name)?;
-    let fields = match schema.get_field_entry(field).field_type() {
-        FieldType::Custom(options) if options.type_name() == "raddle-experiment-v0" => {
-            let parameters = options.params();
-            parameters["fields"]
-                .as_array()
-                .ok_or_else(|| invalid("missing child definitions"))?
-        }
-        _ => return Err(invalid("not a Raddle group")),
-    };
     let group = Group::from_schema(schema)?;
+    if group.field() != schema.get_field(name)? {
+        return Err(invalid("not a Raddle group"));
+    }
     let mut leaves = Vec::new();
     for predicate in predicates {
         leaves.push(match predicate {
             RowPredicate::Equal { child, value } => {
-                let field = group
-                    .string_field(&child)
-                    .map_err(|_| invalid(&format!("unknown or non-string child {child:?}")))?;
-                if !fields
-                    .iter()
-                    .any(|def| def["name"] == child && def["indexed"] == true)
-                {
-                    return Err(invalid(&format!("string child {child:?} is not indexed")));
-                }
+                let field = group.indexed_string_field(&child).map_err(|_| {
+                    invalid(&format!("expected an indexed string child named {child:?}"))
+                })?;
                 Leaf::Equal {
                     child,
                     field,
