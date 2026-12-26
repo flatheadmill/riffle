@@ -21,6 +21,12 @@ search commands to explore the result. The download changes over time; only
 the retained 2025 snapshot has a fixed answer key. See [named places:
 quickstart, disk use and recovery](docs/named-places.md#quickstart).
 
+## Repeated rows
+
+[Exact same-row membership](docs/exists.md) shows the typed `ExistsPlan`
+query and a separate combined Raddle and S2 fixture. This is a programmatic
+API, not a new parser feature or a change to the named-places schema.
+
 ## Dependencies
 
 The current dependencies use fixed Git revisions. Tantivy and `tantivy-common`

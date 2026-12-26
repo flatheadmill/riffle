@@ -1,0 +1,97 @@
+# Exact membership from one repeated row
+
+A feature with rows `(amenity,cafe)` and `(name,school)` has the key
+`amenity` and a value `school`, but no **one row** with both. Use one
+`riffle::query::ExistsPlan` for the correlated test. It implements Tantivy
+`Query`; no new text syntax is enabled.
+
+```rust
+use riffle::query::{ExistsPlan, RowPredicate};
+use tantivy::collector::DocSetCollector;
+use tantivy::query::BooleanQuery;
+
+// Given a Searcher on the combined schema below:
+let key = RowPredicate::equal("key", "amenity");
+let value = RowPredicate::equal("value", "school");
+let same = ExistsPlan::resolve(searcher.schema(), "tags", [key.clone(), value.clone()])?;
+let parents = searcher.search(&same, &DocSetCollector)?;
+
+// Deliberately different: two scopes, two projections, then parent intersection.
+let separate = BooleanQuery::intersection(vec![
+    Box::new(ExistsPlan::resolve(searcher.schema(), "tags", [key])?),
+    Box::new(ExistsPlan::resolve(searcher.schema(), "tags", [value])?),
+]);
+```
+
+Each plan names a group and a nonempty conjunction of local children.
+`RowPredicate::equal` tests exact, case-sensitive UTF-8 on an indexed
+string. For a schema with an unsigned child, e.g.
+`RowPredicate::u64_range("year", 2019, 2021)`, both endpoints are included.
+Resolution checks the bounds before converting to u64. Empty formulas,
+unknown groups or children, unindexed strings, wrong scalar types, inverted
+bounds and overflow are errors, even if there are no segments. Missing is
+neither zero nor an empty string. There is no implicit parent-field lookup.
+
+Resolution binds typed handles once. The plan retains its group and
+predicates for inspection and explanation. Each scorer opens one
+`GroupReader` on the caller's actual segment and alive snapshot, intersects
+row matches in that reader, and projects once. Only exact, sorted unique
+live **parent** IDs enter the constant scorer. Multiple witnesses never
+raise the score. Membership scores 1.0 before any uniform multiplier
+supplied by Tantivy; the node has no boost option. A parent exclusion
+belongs outside the node; parents with
+empty groups or empty rows remain in the live universe. No row OR, row
+negation, ranking, approximation or cutoff is implemented.
+
+## Combined fixture
+
+The [profile](../tests/exists_tags.rs) creates a **new disposable index** with
+`source_id` (stored exact string), `geometry` (spatial Sphere), and one
+Raddle group `tags` containing `Child::string(1, "key", true)` and
+`Child::string(2, "value", true)`. Every source property becomes one row.
+A normal OSM map can be queried directly; this is a correlation oracle,
+not a proposed replacement for named-places.
+
+Register both the spatial plugin and `RaddlePlugin` at creation. Register the
+same set on reopen before writing, merging or collecting garbage. The test
+uses both creation orders, reverses registration on reopen and interleaves
+deletion, merge and GC with fresh reads. It compares stable IDs to direct
+source-map lookups and checks spatial intersection and parent exclusion.
+Do not add Raddle to an existing spatial index, or open the combined index
+for maintenance with Riffle's spatial-only helpers or merge CLI.
+
+```sh
+cargo test --locked --offline --release --test exists --test exists_tags --test raddle_spatial -- --nocapture
+# Optional: directory containing the historical SD features.geojsonseq.
+RIFFLE_SD_CORPUS="$out/corpus" cargo test --locked --offline --release --test exists_tags -- --ignored --nocapture
+cargo tree --locked --offline --workspace -i tantivy
+```
+
+The [eight features](../tests/fixtures/school-tags.jsonl) are lines
+10256, 10258, 10263, 797371, 797372, 834378, 839222 and 901377 of the
+[historical South Dakota conversion](named-places.md#replay-and-provenance),
+with the record separator removed. Data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
+ODbL, via Geofabrik. In particular, `osm:w172454823` has
+`amenity=kindergarten` and `building=school`; `osm:w236026202` has
+`amenity=library` and `operator:type=school`. Both match only the separate
+scopes. Synthetic parents additionally pin a true match, split witnesses,
+an empty group, an empty row and two identical matches.
+
+The optional profile scans all 1,225,614 source records, verifies the stream
+digest and selects the 1,339 with **any** property equal to `school`.
+Before synthetic controls and deletion, 830 satisfy the same-row predicate;
+839 satisfy the separate scopes. The tests emit the exact initial oracle
+and per-stage counts. `open_ns` is one separate timed `GroupReader::open`
+per segment, validating all five v0 files and their relationships. Structural
+row counts include deleted parents until merge. These are observations, not
+estimates of query latency; the query opens its own readers.
+
+## v0 boundary
+
+The [Raddle leaf](../crates/raddle/README.md) owns row transport, schema
+validation, typed handles, file validation and row operations. Its current
+`Group` does not expose the group field or an indexed-string resolver.
+Riffle checks the public Tantivy custom-field type and child `indexed`
+flag during resolution, instead of discovering a bad equality only when
+a first segment is opened. Those are the two v0-specific metadata checks.
+The adapter never decodes Raddle file bytes or interprets row IDs.
