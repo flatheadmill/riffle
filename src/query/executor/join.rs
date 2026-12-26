@@ -191,6 +191,10 @@ fn find_witnesses(
     segments: &[Segment],
     result: &mut [BitSet],
 ) -> tantivy::Result<()> {
+    #[cfg(feature = "distance-sport")]
+    if let Some(opts) = crate::query::sport::options() {
+        return measured_witnesses(index, relation, segments, result, opts);
+    }
     let probes: Vec<_> = segments
         .iter()
         .filter(|s| s.inner.len() != 0)
@@ -224,6 +228,78 @@ fn find_witnesses(
             docs.advance();
         }
     }
+    Ok(())
+}
+
+// Separate opt-in loop keeps all clocks, aggregation and instrumentation out of normal builds.
+#[cfg(feature = "distance-sport")]
+fn measured_witnesses(
+    index: &dyn SpatialIndex,
+    relation: &SpatialRelation,
+    segments: &[Segment],
+    result: &mut [BitSet],
+    opts: crate::query::sport::Options,
+) -> tantivy::Result<()> {
+    use crate::query::sport::{save, Report, Work};
+    use std::time::Instant;
+    use tantivy_spatial::distance::DistanceStats;
+    let mut probes: Vec<_> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.inner.len() != 0)
+        .filter_map(|(ord, s)| s.spatial.as_ref().map(|r| (ord, r, &s.inner)))
+        .collect();
+    if opts.reverse_segments {
+        probes.reverse();
+    }
+    let mut report = Report::new(if opts.diagnostic { segments.len() } else { 0 });
+    let mut heads = Vec::new();
+    let mut samples = Vec::new();
+    for (s, out) in segments.iter().zip(result.iter_mut()) {
+        if s.outer.len() == 0 {
+            continue;
+        }
+        let Some(spatial) = &s.spatial else { continue };
+        let mut docs = BitSetDocSet::from(s.outer.clone());
+        while docs.doc() != TERMINATED {
+            let doc = docs.doc();
+            heads.clear();
+            samples.clear();
+            index.value_heads(spatial.edges_bytes(), doc, &mut heads, usize::MAX)?;
+            let mut hit = false;
+            'values: for &head in &heads {
+                let t = opts.diagnostic.then(Instant::now);
+                let q = index.prepare_join_query(
+                    spatial.edges_bytes(),
+                    head,
+                    relation,
+                    JoinHits::First,
+                )?;
+                report.prepared_values += 1;
+                if let Some(t) = t {
+                    report.preparation_ns += t.elapsed().as_nanos() as u64;
+                }
+                for &(ord, p, m) in &probes {
+                    hit = if opts.diagnostic {
+                        let mut st = DistanceStats::default();
+                        let t = Instant::now();
+                        let h = q.search_profiled(p, m.max_value(), Some(m), &mut st)?.len() != 0;
+                        samples.push((ord, h, Work::sample(&st, t.elapsed().as_nanos() as u64)));
+                        h
+                    } else {
+                        q.search(p, m.max_value(), Some(m))?.len() != 0
+                    };
+                    if hit {
+                        out.insert(doc);
+                        break 'values;
+                    }
+                }
+            }
+            report.end_doc(hit, &samples);
+            docs.advance();
+        }
+    }
+    save(report);
     Ok(())
 }
 

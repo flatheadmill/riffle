@@ -168,6 +168,15 @@ impl Weight for SpatialWeight {
 }
 
 pub(crate) trait PreparedSpatialQuery: Send + Sync {
+    #[cfg(feature = "distance-sport")]
+    fn search_profiled(
+        &self,
+        field: &SpatialFieldReader,
+        max_doc: u32,
+        filter: Option<&BitSet>,
+        stats: &mut tantivy_spatial::distance::DistanceStats,
+    ) -> io::Result<BitSet>;
+
     fn search(
         &self,
         field: &SpatialFieldReader,
@@ -333,7 +342,20 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
                     ));
                 }
                 PreparedQuery::Distance(match hits {
-                    JoinHits::First => Distance::any_within(set, *radius, options),
+                    JoinHits::First => {
+                        #[cfg(feature = "distance-sport")]
+                        if let Some(cfg) = super::sport::options() {
+                            let q = Distance::any_within_with_walk(set, *radius, options, cfg.walk);
+                            return Ok(Box::new(PreparedQuery::Distance(
+                                if cfg.omit_leaf_precheck {
+                                    q.without_leaf_precheck()
+                                } else {
+                                    q
+                                },
+                            )));
+                        }
+                        Distance::any_within(set, *radius, options)
+                    }
                     JoinHits::All => Distance::new(set, *radius, options),
                 })
             }
@@ -389,6 +411,22 @@ pub(crate) enum PreparedQuery<S: Surface> {
 }
 
 impl<S: Surface + 'static> PreparedSpatialQuery for PreparedQuery<S> {
+    #[cfg(feature = "distance-sport")]
+    fn search_profiled(
+        &self,
+        field: &SpatialFieldReader,
+        max_doc: u32,
+        filter: Option<&BitSet>,
+        stats: &mut tantivy_spatial::distance::DistanceStats,
+    ) -> io::Result<BitSet> {
+        let Self::Distance(query) = self else {
+            return Err(io::Error::other("distance profile requires Near"));
+        };
+        let cells = CellIndexReader::open_with_doc_ids(field.cells_bytes(), field.doc_ids_bytes())?;
+        let mut edges = EdgeResolver::new(vec![EdgeReader::<S>::open(field.edges_bytes())?]);
+        Ok(query.search_with_stats(&cells, filter, &mut edges, max_doc, stats))
+    }
+
     fn search(
         &self,
         field: &SpatialFieldReader,

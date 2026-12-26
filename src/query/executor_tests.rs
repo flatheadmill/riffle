@@ -658,3 +658,72 @@ fn spherical_polygon_join_preserves_closed_contact_and_holes() -> tantivy::Resul
     }
     Ok(())
 }
+
+#[cfg(feature = "distance-sport")]
+#[test]
+fn scoped_distance_probes_separate_witnesses_from_negative_proofs() -> tantivy::Result<()> {
+    use crate::query::sport::{measure, Options};
+    use tantivy::collector::DocSetCollector;
+    use tantivy_spatial::distance::DistanceWalk;
+    let mut builder = Schema::builder();
+    let field = builder.add_custom_field("geometry", "spatial", json!({"index":"sphere"}));
+    let kind = builder.add_text_field("kind", STRING);
+    let schema = builder.build();
+    let index = crate::create_index_in_ram(schema.clone())?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    for (k, x) in [
+        ("outer", 0.0),
+        ("outer", 30.0),
+        ("inner", 0.001),
+        ("inner", 70.0),
+    ] {
+        writer.add_document(parse_document(
+            &schema,
+            &json!({"kind":k,"geometry":{"type":"Point","coordinates":[x,0.0]}}).to_string(),
+        )?)?;
+        writer.commit()?;
+    }
+    let reader = index.reader()?;
+    let s = reader.searcher();
+    let stage = |k| {
+        Box::new(PlanNode::Query(Box::new(TermQuery::new(
+            Term::from_field_text(kind, k),
+            IndexRecordOption::Basic,
+        ))))
+    };
+    let q = SpatialExecutor::new(PlanNode::Join {
+        field,
+        outer: stage("outer"),
+        inner: stage("inner"),
+        relation: SpatialRelation::Near(0.0001),
+    });
+    let truth = s.search(&q, &DocSetCollector)?;
+    assert_eq!(truth.len(), 1);
+    for reverse in [false, true] {
+        for (walk, omit) in [
+            (DistanceWalk::Flood, false),
+            (DistanceWalk::Occupied, false),
+            (DistanceWalk::Occupied, true),
+        ] {
+            let (actual, r) = measure(
+                Options {
+                    walk,
+                    omit_leaf_precheck: omit,
+                    reverse_segments: reverse,
+                    diagnostic: true,
+                },
+                || s.search(&q, &DocSetCollector),
+            );
+            assert_eq!(actual?, truth);
+            let r = serde_json::to_value(r.unwrap()).unwrap();
+            assert_eq!(r["outer_negative"], 1);
+            assert_eq!(r["outer_positive"], 1);
+            assert_eq!(r["groups"][0]["probes"], 1);
+            assert_eq!(r["groups"][2]["probes"], 2);
+            assert_eq!(r["segments"].as_array().unwrap().len(), 4);
+        }
+    }
+    assert!(crate::query::sport::options().is_none());
+    Ok(())
+}

@@ -75,12 +75,15 @@ path = "tests/predicate_within.rs"
 name = "plane_relations"
 path = "tests/plane_relations.rs"
 
+[features]
+distance-sport = []
+
 [dependencies]
 query-grammar = { package = "riffle-query-grammar", path = "query-grammar" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tantivy = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
-tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "ee0b9820d6fb355b40cd772a173af529b68505e3" }
+tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "dd585cd7ba1b9bc3428870068f059eeae0c21cac" }
 clap = { version = "4", features = ["derive"] }
 common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
 sha2 = "0.10"

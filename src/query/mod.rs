@@ -1,3 +1,5 @@
+#[cfg(feature = "distance-sport")]
+pub mod sport;
 mod parser;
 mod spatial;
 
