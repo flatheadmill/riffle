@@ -10,6 +10,8 @@ use tantivy::query::{BooleanQuery, EmptyQuery, EnableScoring, Query, Weight};
 use tantivy::schema::{Schema, TextFieldIndexing, TextOptions, STORED, STRING};
 use tantivy::{DocSet, Index, IndexWriter, SegmentReader, TantivyDocument, Term, TERMINATED};
 
+mod common;
+
 fn schema() -> tantivy::Result<Schema> {
     let mut builder = Schema::builder();
     builder.add_text_field("parent", STRING);
@@ -29,11 +31,7 @@ fn schema() -> tantivy::Result<Schema> {
 #[test]
 fn empty_index_rejects_invalid_groups_and_children_at_resolution() -> tantivy::Result<()> {
     let schema = schema()?;
-    let index = Index::builder()
-        .schema(schema.clone())
-        .register_plugin(riffle::spatial_plugin())
-        .register_plugin(Arc::new(RaddlePlugin::new(&schema)?))
-        .create_in_ram()?;
+    let index = riffle::create_index_in_ram_with_plugins(schema.clone(), common::combined(false))?;
     let searcher = index.reader()?.searcher();
     assert!(searcher.segment_readers().is_empty());
     for name in ["", "missing", "parent", "geometry"] {

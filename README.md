@@ -53,6 +53,8 @@ the same common types as Tantivy and Riffle. An application that also depends on
 Tantivy directly must use the same URL and revision shown above. Matching only
 the package version does not preserve Rust type identity across sources.
 
-Register the spatial plugin before constructing writers. After reopening an
-index, `open_opaque_index` attaches the plugin again. The spatial query and join
-interfaces are in `riffle::query`; the examples show document input and queries.
+The spatial and opaque index helpers register only the spatial plugin.
+For a combined index, pass [one application-owned plugin
+factory](docs/exists.md#one-plugin-declaration-per-index) to
+`create_index_with_plugins` and `open_index_with_plugins`. The spatial
+query and join interfaces are in `riffle::query`.

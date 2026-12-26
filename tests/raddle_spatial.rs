@@ -1,12 +1,23 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use raddle::{Child, Group, GroupReader, RaddlePlugin};
+use raddle::{Child, Group, GroupReader};
 use riffle::query::{SpatialPredicate, SpatialQuery};
 use tantivy::collector::DocSetCollector;
 use tantivy::indexer::NoMergePolicy;
 use tantivy::schema::{Field, Schema, FAST, INDEXED};
 use tantivy::{Index, IndexWriter, TantivyDocument, Term};
+
+mod common;
+
+fn check_order(index: &Index, raddle_first: bool) {
+    let plugins = index.custom_plugins();
+    assert_eq!(plugins.len(), 2);
+    let spatial_position = usize::from(raddle_first);
+    assert_eq!(
+        plugins[spatial_position].extensions(),
+        riffle::spatial_plugin().extensions()
+    );
+}
 
 fn answers(index: &Index, geometry: Field) -> tantivy::Result<(BTreeSet<u64>, BTreeSet<u64>)> {
     let searcher = index.reader()?.searcher();
@@ -61,18 +72,12 @@ fn sphere_and_raddle_coexist_through_reopen_deletes_merge_and_gc() -> tantivy::R
         let year = group.u64_field("year")?;
         let crop = group.string_field("crop")?;
         {
-            let raddle = Arc::new(RaddlePlugin::new(&schema)?);
-            let builder = Index::builder().schema(schema.clone());
-            let builder = if raddle_first {
-                builder
-                    .register_plugin(raddle)
-                    .register_plugin(riffle::spatial_plugin())
-            } else {
-                builder
-                    .register_plugin(riffle::spatial_plugin())
-                    .register_plugin(raddle)
-            };
-            let index = builder.create_in_dir(directory.path())?;
+            let index = riffle::create_index_with_plugins(
+                directory.path(),
+                schema.clone(),
+                common::combined(raddle_first),
+            )?;
+            check_order(&index, raddle_first);
             let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
             writer.set_merge_policy(Box::new(NoMergePolicy));
             for id in 0..4 {
@@ -106,15 +111,10 @@ fn sphere_and_raddle_coexist_through_reopen_deletes_merge_and_gc() -> tantivy::R
                 (BTreeSet::from([1, 2]), BTreeSet::from([0, 2]))
             );
         }
-        let mut reopened = Index::open_in_dir(directory.path())?;
-        // Reverse the creation registration order on reopen; the required set is unchanged.
-        if raddle_first {
-            reopened.register_plugin(riffle::spatial_plugin());
-            reopened.register_plugin(Arc::new(RaddlePlugin::new(&schema)?));
-        } else {
-            reopened.register_plugin(Arc::new(RaddlePlugin::new(&schema)?));
-            reopened.register_plugin(riffle::spatial_plugin());
-        }
+        // Reverse registration on reopen; the required set is unchanged.
+        let reopened =
+            riffle::open_index_with_plugins(directory.path(), common::combined(!raddle_first))?;
+        check_order(&reopened, !raddle_first);
         assert_eq!(
             answers(&reopened, geometry)?,
             (BTreeSet::from([1, 2]), BTreeSet::from([0, 2]))
@@ -136,9 +136,8 @@ fn sphere_and_raddle_coexist_through_reopen_deletes_merge_and_gc() -> tantivy::R
             (BTreeSet::from([1]), BTreeSet::from([0]))
         );
         drop(reopened);
-        let mut final_index = Index::open_in_dir(directory.path())?;
-        final_index.register_plugin(riffle::spatial_plugin());
-        final_index.register_plugin(Arc::new(RaddlePlugin::new(&schema)?));
+        let final_index =
+            riffle::open_index_with_plugins(directory.path(), common::combined(raddle_first))?;
         assert_eq!(
             answers(&final_index, geometry)?,
             (BTreeSet::from([1]), BTreeSet::from([0]))

@@ -68,6 +68,43 @@ belongs outside the node; parents with
 empty groups or empty rows remain in the live universe. No row OR, row
 negation, ranking, approximation or cutoff is implemented.
 
+## One plugin declaration per index
+
+An application such as Arpent owns the plugin choice. Use the same
+schema-aware factory for creation and every reopen, including maintenance.
+For a schema with Sphere geometry and one Raddle group:
+
+```rust
+use std::sync::Arc;
+use raddle::RaddlePlugin;
+use tantivy::{schema::Schema, SegmentPlugin};
+
+fn plugins(schema: &Schema) -> tantivy::Result<Vec<Arc<dyn SegmentPlugin>>> {
+    Ok(vec![riffle::spatial_plugin(), Arc::new(RaddlePlugin::new(schema)?)])
+}
+
+let index = riffle::create_index_with_plugins(&path, schema, plugins)?;
+// ... write and commit ...
+drop(index);
+let reopened = riffle::open_index_with_plugins(&path, plugins)?;
+```
+
+For tests, use `create_index_in_ram_with_plugins(schema, plugins)`.
+Creation passes the requested schema; reopen passes the stored schema.
+A factory error stops the operation. Riffle registers plugins in the
+returned order. Tantivy persists custom file extensions, not plugin
+implementations. Their **set** must match, regardless of order. There is
+no runtime discovery. Changing that set requires a new index, even before
+the first segment.
+
+Riffle rejects a mismatch before returning a handle. This also applies to
+`open_index` and `open_opaque_index`: they now refuse combined or plain
+Tantivy indexes at open, not just at writer creation. Raw
+`Index::open_in_dir` bypasses this check. Tantivy validates writer creation,
+but reading component files does not require registration. Do not use a
+raw handle for application queries or merges. Matching extension names
+does not verify file formats or register custom tokenizers.
+
 ## Combined fixture
 
 The [profile](../tests/exists_tags.rs) creates a **new disposable index** with
@@ -77,17 +114,18 @@ Raddle group `tags` containing `Child::string(1, "key", true)` and
 A normal OSM map can be queried directly; this is a correlation oracle,
 not a proposed replacement for named-places.
 
-Register both the spatial plugin and `RaddlePlugin` at creation. Register the
-same set on reopen before writing, merging or collecting garbage. The test
-uses both creation orders, reverses registration on reopen and interleaves
-deletion, merge and GC with fresh reads. It compares stable IDs from text
-and typed plans to direct source-map lookups and checks spatial intersection,
-both sides of a spatial join and parent exclusion.
+The [shared declaration](../tests/common/mod.rs) exercises both creation
+orders and reverses registration on reopen. The test checks stable IDs
+against direct source-map lookups after append, deletion, merge and garbage
+collection, including spatial intersection, both sides of a spatial join
+and parent exclusion. It verifies that the merged components survive and
+the retired components are gone.
+
 Do not add Raddle to an existing spatial index, or open the combined index
 for maintenance with Riffle's spatial-only helpers or merge CLI.
 
 ```sh
-cargo test --locked --offline --release --test exists --test exists_tags --test raddle_spatial -- --nocapture
+cargo test --locked --offline --release --test index_identity --test exists --test exists_tags --test raddle_spatial -- --nocapture
 # Optional: directory containing the historical SD features.geojsonseq.
 RIFFLE_SD_CORPUS="$out/corpus" cargo test --locked --offline --release --test exists_tags -- --ignored --nocapture
 cargo tree --locked --offline --workspace -i tantivy

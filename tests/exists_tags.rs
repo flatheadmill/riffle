@@ -3,23 +3,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::time::Instant;
 
-use raddle::{Child, Group, GroupReader, RaddlePlugin};
+use raddle::{Child, Group, GroupReader};
 use riffle::query::{ExistsPlan, QueryParser, RowPredicate as Row, SpatialPredicate, SpatialQuery};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tantivy::collector::DocSetCollector;
+use tantivy::index::SegmentComponent;
 use tantivy::indexer::NoMergePolicy;
 use tantivy::query::{AllQuery, BooleanQuery, Occur, Query};
 use tantivy::schema::{Field, Schema, Value as _, STORED, STRING};
-use tantivy::{Index, IndexWriter, Searcher, SegmentPlugin, TantivyDocument, Term};
+use tantivy::{Index, IndexWriter, Searcher, TantivyDocument, TantivyError, Term};
+
+mod common;
 
 type Ids = BTreeSet<String>;
 const DELETE: [&str; 2] = ["osm:n357080717", "fixture:true"];
+const APPEND: &str = "fixture:appended";
 const CROSS: &str = "osm:w172454823";
 const SAME: &str = "tags:$exists(key:amenity AND value:school)";
 const SEPARATE: &str = "tags:$exists(key:amenity) AND tags:$exists(value:school)";
@@ -92,26 +95,7 @@ impl Oracle {
     }
 }
 
-fn plugins(schema: &Schema, raddle_first: bool) -> tantivy::Result<[Arc<dyn SegmentPlugin>; 2]> {
-    let mut plugins = [
-        riffle::spatial_plugin(),
-        Arc::new(RaddlePlugin::new(schema)?),
-    ];
-    if raddle_first {
-        plugins.reverse();
-    }
-    Ok(plugins)
-}
-
-fn reopen(path: &Path, raddle_first: bool) -> tantivy::Result<Index> {
-    let mut index = Index::open_in_dir(path)?;
-    for plugin in plugins(&index.schema(), raddle_first)? {
-        index.register_plugin(plugin);
-    }
-    Ok(index)
-}
-
-fn populate(index: &Index, features: &[Feature]) -> tantivy::Result<()> {
+fn populate(index: &Index, features: &[Feature]) -> tantivy::Result<TantivyDocument> {
     let schema = index.schema();
     let source_id = schema.get_field("source_id")?;
     let geometry = schema.get_field("geometry")?;
@@ -162,7 +146,8 @@ fn populate(index: &Index, features: &[Feature]) -> tantivy::Result<()> {
     }
     writer.commit()?;
     writer.wait_merging_threads()?;
-    Ok(())
+    // Commit this additional matching control only after reopening.
+    document(APPEND, &point, vec![school()?])
 }
 
 fn hits(searcher: &Searcher, id: Field, query: &dyn Query) -> tantivy::Result<Ids> {
@@ -177,7 +162,7 @@ fn hits(searcher: &Searcher, id: Field, query: &dyn Query) -> tantivy::Result<Id
 fn check(index: &Index, expected: &Oracle, raddle_first: bool, stage: &str) -> tantivy::Result<()> {
     let searcher = index.reader()?.searcher();
     let segments = searcher.segment_readers();
-    if stage == "merged" || stage == "final" {
+    if matches!(stage, "merged" | "collected" | "final") {
         assert_eq!(segments.len(), 1);
     } else {
         assert!(segments.len() >= 2);
@@ -292,6 +277,17 @@ fn check(index: &Index, expected: &Oracle, raddle_first: bool, stage: &str) -> t
     Ok(())
 }
 
+fn component_paths(index: &Index) -> tantivy::Result<Vec<PathBuf>> {
+    let meta = index.load_metas()?;
+    let mut paths = Vec::new();
+    for segment in &meta.segments {
+        for ext in &meta.persisted_custom_extensions {
+            paths.push(segment.relative_path(SegmentComponent::Custom(ext.clone())));
+        }
+    }
+    Ok(paths)
+}
+
 fn lifecycle(features: &[Feature]) -> tantivy::Result<()> {
     let mut builder = Schema::builder();
     let id = builder.add_text_field("source_id", STRING | STORED);
@@ -314,20 +310,40 @@ fn lifecycle(features: &[Feature]) -> tantivy::Result<()> {
                 json!({"same":expected.same, "split_only":&expected.separate - &expected.same})
             );
         }
-        {
-            let mut builder = Index::builder().schema(schema.clone());
-            for plugin in plugins(&schema, first)? {
-                builder = builder.register_plugin(plugin);
-            }
-            let index = builder.create_in_dir(directory.path())?;
-            populate(&index, features)?;
+        let path = directory.path();
+        let create_order = common::combined(first);
+        let reverse = common::combined(!first);
+        let append = {
+            let index = riffle::create_index_with_plugins(path, schema.clone(), &create_order)?;
+            let append = populate(&index, features)?;
             check(&index, &expected, first, "created")?;
-        }
+            append
+        };
+        // The spatial-only wrappers must refuse before either component
+        // can be read. A subsequent correct reopen still sees every row.
+        assert!(matches!(
+            riffle::open_index(path),
+            Err(TantivyError::MissingPlugin(_))
+        ));
+        assert!(matches!(
+            riffle::open_opaque_index(path),
+            Err(TantivyError::MissingPlugin(_))
+        ));
         {
-            let index = reopen(directory.path(), !first)?;
+            let index = riffle::open_index_with_plugins(path, &reverse)?;
             check(&index, &expected, first, "reopened")?;
             let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
             writer.set_merge_policy(Box::new(NoMergePolicy));
+            writer.add_document(append)?;
+            writer.commit()?;
+            for ids in [
+                &mut expected.all,
+                &mut expected.same,
+                &mut expected.separate,
+            ] {
+                assert!(ids.insert(APPEND.to_owned()));
+            }
+            check(&index, &expected, first, "appended")?;
             for source in DELETE {
                 writer.delete_term(Term::from_field_text(id, source));
             }
@@ -336,17 +352,24 @@ fn lifecycle(features: &[Feature]) -> tantivy::Result<()> {
             check(&index, &expected, first, "deleted")?;
         }
         {
-            let index = reopen(directory.path(), first)?;
+            let index = riffle::open_index_with_plugins(path, create_order)?;
             check(&index, &expected, first, "deleted-reopened")?;
             let mut writer: IndexWriter = index.writer_with_num_threads(1, 50_000_000)?;
             writer.set_merge_policy(Box::new(NoMergePolicy));
+            let old = component_paths(&index)?;
+            assert!(!old.is_empty() && old.iter().all(|p| path.join(p).is_file()));
             writer.merge(&index.searchable_segment_ids()?).wait()?;
+            check(&index, &expected, first, "merged")?;
             writer.garbage_collect_files().wait()?;
             writer.wait_merging_threads()?;
-            check(&index, &expected, first, "merged")?;
+            assert!(old.iter().all(|p| !path.join(p).exists()));
+            assert!(component_paths(&index)?
+                .iter()
+                .all(|p| path.join(p).is_file()));
+            check(&index, &expected, first, "collected")?;
         }
         check(
-            &reopen(directory.path(), !first)?,
+            &riffle::open_index_with_plugins(path, reverse)?,
             &expected,
             first,
             "final",
