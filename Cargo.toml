@@ -1,6 +1,10 @@
 [workspace]
-members = ["query-grammar"]
+members = ["query-grammar", "crates/raddle"]
 resolver = "2"
+
+[workspace.dependencies]
+tantivy = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
+common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
 
 [package]
 name = "riffle"
@@ -80,13 +84,14 @@ name = "plane_relations"
 path = "tests/plane_relations.rs"
 
 [dependencies]
+raddle = { path = "crates/raddle" }
 query-grammar = { package = "riffle-query-grammar", path = "query-grammar" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
-tantivy = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
+tantivy = { workspace = true }
 tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "53ed643d4d1a579cf6ebd812636792d486f3d33b" }
 clap = { version = "4", features = ["derive"] }
-common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
+common = { workspace = true }
 sha2 = "0.10"
 tempfile = "3"
 

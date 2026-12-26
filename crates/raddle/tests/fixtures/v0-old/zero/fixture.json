@@ -1,0 +1,126 @@
+{
+  "answers": {
+    "all": [],
+    "both": [],
+    "ids": [],
+    "live": 0,
+    "not_exists": [],
+    "parents": 0,
+    "projected": [],
+    "red": [],
+    "rows": 0,
+    "segment": "0123456789abcdef0123456789abcdef",
+    "year": []
+  },
+  "files": {
+    "rcol": {
+      "bytes": 256,
+      "normalized_sha256": "067456d31b18cc6435fd8c55d508912ab3e1391e49bd7052d3b3f60c43f10bcc",
+      "original_sha256": "5ae4766c9df3cc7ea150a2f680a25d9fb1c4cf743eee6cc7e98304f7e503d383"
+    },
+    "rowp": {
+      "bytes": 80,
+      "normalized_sha256": "3fd72e9bcc9d53892cbeaedbc6f0a82fceda71f348e0936d86dba31259b15fc9",
+      "original_sha256": "e06d415ff2d6c06295c3d320c224edf6ca550aeb9ab36f23cf9c859ccd59f251"
+    },
+    "rpar": {
+      "bytes": 84,
+      "normalized_sha256": "3b087661dc0fb8e3a24cae2e4322bf0ba89757b1357a8e5c9b9a346c7c299cf7",
+      "original_sha256": "f8ad3902b00781767ede9f3cd7fb3628e90f677f5e81a53cc4e2963da372e901"
+    },
+    "rpost": {
+      "bytes": 88,
+      "normalized_sha256": "138863acda27e4e58a202842e73e6a96c259d4c97c695c7cdf4ef17af5564627",
+      "original_sha256": "13554ccbe3e4709c496df7548b7151da854a12f14b030bc69f96ef9d9b1192d2"
+    },
+    "rterm": {
+      "bytes": 104,
+      "normalized_sha256": "fcb9f66c1fb79ec9242853ed14e1371828d028f5939d4fbdc0196d7cb493cb9e",
+      "original_sha256": "94f7a06e1715f66f3e6009cd11bf286535579bd7a2c7b2711a5fe164b02df196"
+    }
+  },
+  "permutation": [],
+  "schema": [
+    {
+      "name": "id",
+      "options": {
+        "fast": true,
+        "fieldnorms": true,
+        "indexed": true,
+        "stored": false
+      },
+      "type": "u64"
+    },
+    {
+      "name": "sort",
+      "options": {
+        "fast": true,
+        "fieldnorms": false,
+        "indexed": false,
+        "stored": false
+      },
+      "type": "u64"
+    },
+    {
+      "name": "observations",
+      "options": {
+        "params": {
+          "fields": [
+            {
+              "id": 3,
+              "indexed": false,
+              "kind": "u64",
+              "name": "year"
+            },
+            {
+              "id": 9,
+              "indexed": true,
+              "kind": "str",
+              "name": "crop"
+            }
+          ],
+          "version": 0
+        },
+        "type_name": "raddle-experiment-v0"
+      },
+      "type": "custom"
+    }
+  ],
+  "schema_sha256": [
+    116,
+    97,
+    253,
+    84,
+    229,
+    203,
+    117,
+    254,
+    198,
+    196,
+    247,
+    95,
+    143,
+    249,
+    205,
+    61,
+    3,
+    105,
+    150,
+    6,
+    43,
+    109,
+    1,
+    18,
+    219,
+    218,
+    179,
+    107,
+    65,
+    240,
+    34,
+    221
+  ],
+  "segment": "0123456789abcdef0123456789abcdef",
+  "source": "1d96b78108833d7f0f60fd4aba734cb752925023",
+  "tuples": []
+}

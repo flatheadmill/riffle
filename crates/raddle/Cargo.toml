@@ -1,0 +1,21 @@
+[package]
+name = "raddle"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Parent-owned repeated rows for Tantivy segment plugins"
+
+[features]
+default = ["mmap"]
+mmap = ["tantivy/mmap"]
+
+[dependencies]
+tantivy = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = "1"
+
+[dev-dependencies]
+rand = "0.9"
+tempfile = "3"

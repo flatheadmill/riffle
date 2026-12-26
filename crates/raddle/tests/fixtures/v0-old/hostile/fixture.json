@@ -1,0 +1,266 @@
+{
+  "answers": {
+    "all": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "both": [
+      4
+    ],
+    "ids": [
+      6,
+      5,
+      4,
+      3,
+      2,
+      1,
+      0
+    ],
+    "live": 7,
+    "not_exists": [
+      0,
+      1,
+      4,
+      6
+    ],
+    "parents": 7,
+    "projected": [
+      3
+    ],
+    "red": [
+      1,
+      3,
+      4,
+      8
+    ],
+    "rows": 10,
+    "segment": "0123456789abcdef0123456789abcdef",
+    "year": [
+      2,
+      4,
+      7
+    ]
+  },
+  "files": {
+    "rcol": {
+      "bytes": 592,
+      "normalized_sha256": "5f56d46699a2b15fce7de384b9f97171adc63d527971d1385b47df112228acf4",
+      "original_sha256": "05f0a913f5ca040c072b921f5aaeb6e6523acf97a2b74aa0dbadfed87f64b956"
+    },
+    "rowp": {
+      "bytes": 120,
+      "normalized_sha256": "942551dfe5cee3321175745d52d12089fd9e943034a619a20a5f03b386f16681",
+      "original_sha256": "71eec03884efaf6817d4e40d3fb07dcb2e2cf51a8b057f0f106cb3d8c650980d"
+    },
+    "rpar": {
+      "bytes": 112,
+      "normalized_sha256": "45f926a734738d6a8a6e8f7e5d37caa394373831bd7f94ccfdfa95b217038fd0",
+      "original_sha256": "f34cf55f09e0fda8a3d551a165761c25f955a5bce9ba28f99161fed3f3c1a678"
+    },
+    "rpost": {
+      "bytes": 112,
+      "normalized_sha256": "7681a8100ae13fda27d7b710bef7d6d8119be8d37187e0025a89e80c58335824",
+      "original_sha256": "bb818fcb0cd511d55cdf53c7b69076b6ea1caf0079b6d4849075cd003d13c762"
+    },
+    "rterm": {
+      "bytes": 231,
+      "normalized_sha256": "4a0d7f671a1bf9dbe3a3dc855704c11f6a070a6d819d5c5894af9b32dbdb62be",
+      "original_sha256": "fb05ec94bc432e64d776e90d061c2d3383402a6c40267844e0d386bbd3d1cc89"
+    }
+  },
+  "permutation": [
+    6,
+    5,
+    4,
+    3,
+    2,
+    1,
+    0
+  ],
+  "schema": [
+    {
+      "name": "id",
+      "options": {
+        "fast": true,
+        "fieldnorms": true,
+        "indexed": true,
+        "stored": false
+      },
+      "type": "u64"
+    },
+    {
+      "name": "sort",
+      "options": {
+        "fast": true,
+        "fieldnorms": false,
+        "indexed": false,
+        "stored": false
+      },
+      "type": "u64"
+    },
+    {
+      "name": "observations",
+      "options": {
+        "params": {
+          "fields": [
+            {
+              "id": 3,
+              "indexed": false,
+              "kind": "u64",
+              "name": "year"
+            },
+            {
+              "id": 9,
+              "indexed": true,
+              "kind": "str",
+              "name": "crop"
+            }
+          ],
+          "version": 0
+        },
+        "type_name": "raddle-experiment-v0"
+      },
+      "type": "custom"
+    }
+  ],
+  "schema_sha256": [
+    116,
+    97,
+    253,
+    84,
+    229,
+    203,
+    117,
+    254,
+    198,
+    196,
+    247,
+    95,
+    143,
+    249,
+    205,
+    61,
+    3,
+    105,
+    150,
+    6,
+    43,
+    109,
+    1,
+    18,
+    219,
+    218,
+    179,
+    107,
+    65,
+    240,
+    34,
+    221
+  ],
+  "segment": "0123456789abcdef0123456789abcdef",
+  "source": "1d96b78108833d7f0f60fd4aba734cb752925023",
+  "tuples": [
+    [],
+    [
+      [
+        [
+          3,
+          {
+            "U64": 2020
+          }
+        ]
+      ],
+      [
+        [
+          9,
+          {
+            "Str": "red"
+          }
+        ]
+      ],
+      []
+    ],
+    [],
+    [
+      [
+        [
+          3,
+          {
+            "U64": 2020
+          }
+        ],
+        [
+          9,
+          {
+            "Str": "red"
+          }
+        ]
+      ],
+      [
+        [
+          3,
+          {
+            "U64": 0
+          }
+        ],
+        [
+          9,
+          {
+            "Str": ""
+          }
+        ]
+      ],
+      []
+    ],
+    [
+      [
+        [
+          3,
+          {
+            "U64": 2019
+          }
+        ],
+        [
+          9,
+          {
+            "Str": "red"
+          }
+        ]
+      ],
+      [
+        [
+          3,
+          {
+            "U64": 2020
+          }
+        ],
+        [
+          9,
+          {
+            "Str": "blue"
+          }
+        ]
+      ],
+      [
+        [
+          9,
+          {
+            "Str": "red"
+          }
+        ]
+      ]
+    ],
+    [
+      []
+    ],
+    []
+  ]
+}
