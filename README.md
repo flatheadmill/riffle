@@ -3,6 +3,9 @@
 Riffle supplies spatial indexing, queries and joins through Tantivy's segment
 plugin and query interfaces.
 
+The [named places quickstart](docs/named-places.md) builds a complete tagged
+South Dakota index and queries parks, rivers, towns and roads across segments.
+
 The current dependencies use fixed Git revisions. Tantivy and `tantivy-common`
 come from the same revision; `tantivy-spatial` comes from a separate revision of
 the same repository. Use `Cargo.lock` and `cargo build --locked` to retain the
@@ -32,5 +35,6 @@ stored inner geometry values against the fan-out across active outer segments.
 Before reversing, it checks that enough eligible outer documents actually
 have values. Positive-radius searches use a larger margin because each probe
 must search the distance boundary. When the estimate is close, it keeps the
-outer-driven search and stops at the first inner witness. Plane joins keep their existing direction. This choice
-changes neither the query syntax nor the index format.
+outer-driven search and stops at the first inner witness. Plane joins keep their
+existing direction. This choice changes neither the query syntax nor the index
+format.

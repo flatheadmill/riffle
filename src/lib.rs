@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tantivy::schema::Schema;
 use tantivy::{Index, SegmentPlugin};
 
+pub mod fuzzy;
 pub mod query;
 pub mod spatial;
 mod spatial_input;

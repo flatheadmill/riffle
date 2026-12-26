@@ -127,9 +127,9 @@ fn bounds_ring([lo, hi]: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
 
 impl Query for SpatialQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let searcher = scoring
-            .searcher()
-            .expect("searcher required for spatial query");
+        let searcher = scoring.searcher().ok_or_else(|| {
+            tantivy::TantivyError::InvalidArgument("searcher required for spatial query".into())
+        })?;
         let index = field_index(&searcher.index().schema(), self.field)?;
         let geometry = match &self.geometry {
             SourceGeometry::Coordinates(coordinates) => GeometryInput::Coordinates(coordinates),
@@ -343,31 +343,19 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
                 }
                 PreparedQuery::Distance(match hits {
                     JoinHits::First => {
+                        let query = Distance::any_within(set, *radius, options);
                         #[cfg(feature = "distance-sport")]
                         if let Some(cfg) = super::sport::options() {
-                            let q = Distance::any_within_with_walk(set, *radius, options, cfg.walk);
-                            return Ok(Box::new(PreparedQuery::Distance(
-                                if cfg.omit_leaf_precheck {
-                                    q.without_leaf_precheck()
-                                } else {
-                                    q
-                                },
-                            )));
+                            if cfg.walk_first && S::DIMENSIONS == 3 && *radius > 0.0 {
+                                return Ok(Box::new(PreparedQuery::DeferredFirst(query)));
+                            }
+                            return Ok(Box::new(PreparedQuery::Distance(query)));
                         }
-                        if cfg!(feature = "occupied-first") && S::DIMENSIONS == 3 && *radius > 0.0 {
-                            let query = Distance::any_within_with_walk(
-                                set,
-                                *radius,
-                                options,
-                                tantivy_spatial::distance::DistanceWalk::Occupied,
-                            );
-                            #[cfg(feature = "occupied-walk-first")]
+                        #[cfg(feature = "occupied-walk-first")]
+                        if S::DIMENSIONS == 3 && *radius > 0.0 {
                             return Ok(Box::new(PreparedQuery::DeferredFirst(query)));
-                            #[cfg(not(feature = "occupied-walk-first"))]
-                            query
-                        } else {
-                            Distance::any_within(set, *radius, options)
                         }
+                        query
                     }
                     JoinHits::All => Distance::new(set, *radius, options),
                 })
@@ -420,7 +408,7 @@ pub(crate) enum PreparedQuery<S: Surface> {
     Contains(Contains<S>),
     Within(Within<S>),
     Distance(Distance<S>),
-    #[cfg(feature = "occupied-walk-first")]
+    #[cfg(any(feature = "distance-sport", feature = "occupied-walk-first"))]
     DeferredFirst(Distance<S>),
     Plane(PlaneQuery, Predicate, bool),
 }
@@ -434,12 +422,16 @@ impl<S: Surface + 'static> PreparedSpatialQuery for PreparedQuery<S> {
         filter: Option<&BitSet>,
         stats: &mut tantivy_spatial::distance::DistanceStats,
     ) -> io::Result<BitSet> {
-        let Self::Distance(query) = self else {
-            return Err(io::Error::other("distance profile requires Near"));
-        };
         let cells = CellIndexReader::open_with_doc_ids(field.cells_bytes(), field.doc_ids_bytes())?;
         let mut edges = EdgeResolver::new(vec![EdgeReader::<S>::open(field.edges_bytes())?]);
-        Ok(query.search_with_stats(&cells, filter, &mut edges, max_doc, stats))
+        match self {
+            Self::Distance(query) => {
+                Ok(query.search_with_stats(&cells, filter, &mut edges, max_doc, stats))
+            }
+            Self::DeferredFirst(query) => Ok(query
+                .search_occupied_first_walk_with_stats(&cells, filter, &mut edges, max_doc, stats)),
+            _ => Err(io::Error::other("distance profile requires Near")),
+        }
     }
 
     fn search(
@@ -455,7 +447,7 @@ impl<S: Surface + 'static> PreparedSpatialQuery for PreparedQuery<S> {
             Self::Contains(query) => query.search(&cells, filter, &mut edges, max_doc),
             Self::Within(query) => query.search(&cells, filter, &mut edges, max_doc),
             Self::Distance(query) => query.search(&cells, filter, &mut edges, max_doc),
-            #[cfg(feature = "occupied-walk-first")]
+            #[cfg(any(feature = "distance-sport", feature = "occupied-walk-first"))]
             Self::DeferredFirst(query) => {
                 query.search_occupied_first_walk(&cells, filter, &mut edges, max_doc)
             }

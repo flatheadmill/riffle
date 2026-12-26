@@ -2,12 +2,11 @@
 //! The ordinary build has no dependency on this module.
 use serde::Serialize;
 use std::cell::{Cell, RefCell};
-use tantivy_spatial::distance::{DistancePhaseStats, DistanceStats, DistanceWalk};
+use tantivy_spatial::distance::{DistancePhaseStats, DistanceStats};
 
 #[derive(Clone, Copy)]
 pub struct Options {
-    pub walk: DistanceWalk,
-    pub omit_leaf_precheck: bool,
+    pub walk_first: bool,
     pub reverse_segments: bool,
     pub diagnostic: bool,
 }
@@ -45,38 +44,25 @@ where
     (result, REPORT.take())
 }
 
-macro_rules! counters { ($($f:ident),+ $(,)?) => {
+macro_rules! counters { ($name:ident: $($f:ident),+ $(,)?) => {
     #[derive(Default,Clone,Serialize)]
-    struct Phase { $($f:u64,)+ }
-    impl Phase {
+    struct $name { $($f:u64,)+ }
+    impl $name {
         fn observe(&mut self,s:&DistancePhaseStats){$(self.$f+=s.$f;)+}
-        fn merge(&mut self,s:&Phase){$(self.$f+=s.$f;)+}
+        fn merge(&mut self,s:&$name){$(self.$f+=s.$f;)+}
     }
 };}
 counters!(
+    Occupied:
     queue_pops,
     range_lookups,
     empty_lookups,
-    kd_nearest_calls,
-    kd_within_calls,
     stored_cells_opened,
-    clipped_shape_refs,
-    document_lookups,
-    seen_skips,
-    filtered_skips,
     geometry_locates,
     stored_edge_fetches,
     edge_pairs,
-    containment_edges,
-    point_lookups,
     query_contains_tests,
-    complete_member_contains_tests,
-    occupied_roots_visited,
-    occupied_roots_rejected,
     boundary_rejected_ranges,
-    rejected_without_payload,
-    rejected_after_sidecar,
-    rejected_after_leaf_decode,
     rejected_positions,
     range_splits,
     leaf_prechecks,
@@ -92,14 +78,57 @@ counters!(
     query_nodes,
     query_nodes_rejected
 );
+
+#[derive(Default, Clone, Serialize)]
+struct Containment {
+    point_lookups: u64,
+    empty_lookups: u64,
+    stored_cells_opened: u64,
+    clipped_shape_refs: u64,
+    seen_skips: u64,
+    document_lookups: u64,
+    filtered_skips: u64,
+    settled_document_skips: u64,
+    geometry_locates: u64,
+    complete_member_contains_tests: u64,
+    documents_added: u64,
+}
+
+impl Containment {
+    fn observe(&mut self, stats: &tantivy_spatial::intersects::ContainmentStats) {
+        self.point_lookups += stats.point_lookups;
+        self.empty_lookups += stats.empty_lookups;
+        self.stored_cells_opened += stats.stored_cells_opened;
+        self.clipped_shape_refs += stats.candidates.clipped_shape_refs;
+        self.seen_skips += stats.candidates.seen_skips;
+        self.document_lookups += stats.candidates.document_lookups;
+        self.filtered_skips += stats.candidates.filtered_skips;
+        self.settled_document_skips += stats.candidates.settled_document_skips;
+        self.geometry_locates += stats.geometry_locates;
+        self.complete_member_contains_tests += stats.complete_member_contains_tests;
+        self.documents_added += stats.documents_added;
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.point_lookups += other.point_lookups;
+        self.empty_lookups += other.empty_lookups;
+        self.stored_cells_opened += other.stored_cells_opened;
+        self.clipped_shape_refs += other.clipped_shape_refs;
+        self.seen_skips += other.seen_skips;
+        self.document_lookups += other.document_lookups;
+        self.filtered_skips += other.filtered_skips;
+        self.settled_document_skips += other.settled_document_skips;
+        self.geometry_locates += other.geometry_locates;
+        self.complete_member_contains_tests += other.complete_member_contains_tests;
+        self.documents_added += other.documents_added;
+    }
+}
 #[derive(Default, Clone, Serialize)]
 pub(crate) struct Work {
     probes: u64,
     ns: u64,
-    containment: Phase,
-    covering: Phase,
-    flood: Phase,
-    occupied: Phase,
+    containment: Containment,
+    occupied: Occupied,
 }
 impl Work {
     pub(crate) fn sample(st: &DistanceStats, ns: u64) -> Self {
@@ -109,8 +138,6 @@ impl Work {
             ..Self::default()
         };
         w.containment.observe(&st.containment);
-        w.covering.observe(&st.covering);
-        w.flood.observe(&st.flood);
         w.occupied.observe(&st.occupied);
         w
     }
@@ -118,8 +145,6 @@ impl Work {
         self.probes += r.probes;
         self.ns += r.ns;
         self.containment.merge(&r.containment);
-        self.covering.merge(&r.covering);
-        self.flood.merge(&r.flood);
         self.occupied.merge(&r.occupied);
     }
 }

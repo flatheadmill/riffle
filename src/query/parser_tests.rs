@@ -94,7 +94,7 @@ fn test_leaf_omission_and_partial_recovery() -> tantivy::Result<()> {
         let UserInputAst::Leaf(leaf) = query_grammar::parse_query(text).unwrap() else {
             panic!("expected leaf");
         };
-        let (node, errors) = fixture.parser.resolve_leaf(*leaf);
+        let (node, errors) = fixture.parser.resolve_leaf(*leaf, "root");
         assert_eq!(matches!(node, Node::Omitted), omitted, "{text}");
         assert_eq!(errors.len(), error_count, "{text}");
         let (query, errors) = fixture
@@ -116,7 +116,7 @@ fn test_leaf_omission_and_partial_recovery() -> tantivy::Result<()> {
         field: Some("number".into()),
         elements: Vec::new(),
     };
-    let (node, errors) = fixture.parser.resolve_leaf(empty_set);
+    let (node, errors) = fixture.parser.resolve_leaf(empty_set, "root");
     assert!(matches!(node, Node::Query(_)));
     assert!(errors.is_empty());
     assert_eq!(fixture.searcher.search(node.compile().as_ref(), &Count)?, 0);

@@ -3,7 +3,7 @@ pub mod sport;
 mod parser;
 mod spatial;
 
-pub use parser::QueryParser;
+pub use parser::{QueryParser, QueryPlan};
 pub use spatial::{SpatialPredicate, SpatialQuery};
 pub use tantivy::query::QueryParserError;
 

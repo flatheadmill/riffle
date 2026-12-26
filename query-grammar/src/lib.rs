@@ -318,6 +318,64 @@ mod tests {
         }
     }
 
+    fn assert_poisoned(ast: UserInputAst) {
+        assert!(matches!(ast, UserInputAst::Leaf(leaf)
+            if matches!(*leaf, super::UserInputLeaf::InvalidExtension {..})));
+    }
+
+    #[test]
+    fn fuzzy_is_a_typed_call_not_a_literal_or_a_group() {
+        for text in [
+            r#"label:$fuzzy("North \"A\" Park")"#,
+            r#"label:$fuzzy('North "A" Park')"#,
+        ] {
+            let ast = parse_query(text).unwrap();
+            assert_eq!(parse_query_lenient(text), (ast.clone(), vec![]));
+            assert_eq!(
+                ast,
+                super::UserInputLeaf::Fuzzy {
+                    field: Some("label".into()),
+                    text: "North \"A\" Park".into(),
+                }
+                .into()
+            );
+        }
+        for text in [
+            r#"label:"$fuzzy(Park)""#,
+            r#"label:/$unknown(Park)/"#,
+            "label:(a OR b)",
+        ] {
+            let ast = parse_query(text).unwrap();
+            assert!(!ast.has_extension());
+            assert_eq!(parse_query_lenient(text), (ast, vec![]));
+        }
+        for bad in [
+            r#"label:$fuzzy("x",1)"#,
+            "label:$fuzzy(x)",
+            "label:$fuzzy()",
+            r#"label:$fuzzy("unterminated)"#,
+            r#"label:$fuzzy ("x")"#,
+            "label:$not_registered2(Park)",
+            "$query(x)",
+        ] {
+            let text = format!("kind:park AND -{bad}");
+            assert!(parse_query(&text).is_err(), "{text}");
+            let (ast, errors) = parse_query_lenient(&text);
+            assert!(!errors.is_empty(), "{text}");
+            assert_poisoned(ast);
+        }
+    }
+
+    #[test]
+    fn unparsed_suffix_cannot_hide_a_reserved_call() {
+        // An extra closing delimiter can stop recovery before a negated call.
+        let text = "kind:park ) AND -label:$fuzzy(bad)";
+        assert!(parse_query(text).is_err());
+        let (ast, errors) = parse_query_lenient(text);
+        assert!(!errors.is_empty());
+        assert_poisoned(ast);
+    }
+
     #[test]
     fn test_spatial_lenient_discards_unknown_boundary() {
         for (call, error_at, message) in [
@@ -354,7 +412,7 @@ mod tests {
         ] {
             let text = format!("kind:park AND geo:{call}");
             let (ast, errors) = parse_query_lenient(&text);
-            assert_eq!(ast, parse_query("kind:park").unwrap(), "{text}");
+            assert_poisoned(ast);
             assert_eq!(
                 errors,
                 vec![crate::LenientError {
@@ -370,15 +428,12 @@ mod tests {
     fn test_spatial_lenient_child_error_position() {
         let text = "kind:park AND geo:$within(1km, $query(kind:))";
         let (ast, errors) = parse_query_lenient(text);
-        assert_eq!(
-            ast,
-            parse_query("kind:park AND geo:$within(1km, $query())").unwrap()
-        );
+        assert_poisoned(ast);
         assert_eq!(
             errors,
             vec![crate::LenientError {
                 pos: text.find("))").unwrap(),
-                message: "expected word".to_string()
+                message: "$query: expected word".to_string()
             }]
         );
     }
@@ -397,10 +452,7 @@ mod tests {
         ] {
             let text = format!("kind:park AND geo:$within(1km, $query({suffix}");
             let (ast, errors) = parse_query_lenient(&text);
-            assert_eq!(
-                ast,
-                parse_query("kind:park AND geo:$within(1km, $query(kind:trail))").unwrap()
-            );
+            assert_poisoned(ast);
             let expected = expected_messages
                 .into_iter()
                 .map(|message| crate::LenientError {
@@ -412,11 +464,7 @@ mod tests {
         }
         let text = "kind:park AND geo:$within(1km, $query(kind:trail) AND open:true";
         let (ast, errors) = parse_query_lenient(text);
-        assert_eq!(
-            ast,
-            parse_query("kind:park AND geo:$within(1km, $query(kind:trail)) AND open:true")
-                .unwrap()
-        );
+        assert_poisoned(ast);
         assert_eq!(
             errors,
             vec![crate::LenientError {

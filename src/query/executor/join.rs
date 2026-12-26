@@ -15,7 +15,7 @@ struct Segment {
 // work estimate, not a claim that geometries have equal extent or complexity.
 const MAX_ANCHOR_VALUES: usize = 256;
 // A prepared anchor can be much more expensive than a handful of point
-// witnesses. A positive-radius flood also pays for its boundary in each
+// witnesses. A positive-radius search also pays for its boundary in each
 // probed segment, even when a forward search would stop in the interior.
 const MIN_OUTER_PER_ANCHOR: usize = 128;
 fn outer_per_anchor(outer_segments: usize, relation: &SpatialRelation) -> usize {

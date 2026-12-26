@@ -14,10 +14,11 @@ use tantivy::query::BitSetDocSet;
 use tantivy::schema::{FieldType, Value as DocumentValue};
 use tantivy::{DocAddress, DocSet, Searcher, TantivyDocument, TERMINATED};
 use tantivy_spatial::cell_index_reader::CellIndexReader;
-use tantivy_spatial::distance::{Distance, DistancePhaseStats, DistanceStats, DistanceWalk};
+use tantivy_spatial::distance::{Distance, DistancePhaseStats, DistanceStats};
 use tantivy_spatial::edge_reader::EdgeReader;
 use tantivy_spatial::edge_resolver::EdgeResolver;
 use tantivy_spatial::geometry_set::GeometrySet;
+use tantivy_spatial::intersects::ContainmentStats;
 use tantivy_spatial::region_coverer::CovererOptions;
 use tantivy_spatial::s1chord_angle::S1ChordAngle;
 use tantivy_spatial::sphere::Sphere;
@@ -36,7 +37,7 @@ use blocks::{BlockCache, IndexedField};
 use support::{create_file, file_sha256, sha256, write_json, IngestRecord, Result};
 
 #[derive(Parser)]
-#[command(about = "Compare Sphere distance walks on an identified corpus")]
+#[command(about = "Measure Sphere distance search on an identified corpus")]
 struct Args {
     #[command(subcommand)]
     command: Command,
@@ -110,15 +111,13 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         queries: PathBuf,
-        #[arg(long, value_enum)]
-        walk: Walk,
         /// Pass live-document eligibility into the distance query.
         #[arg(long, value_enum, default_value_t = Filter::None)]
         filter: Filter,
         /// Open the optional document id file, or ignore it even when present.
         #[arg(long, value_enum, default_value_t = DocIds::Ignore)]
         docids: DocIds,
-        /// Build distinct document lists for the occupied sidecar walk.
+        /// Build distinct document lists for the document sidecar.
         #[arg(long)]
         blocks: bool,
         #[arg(long, default_value_t = 5)]
@@ -150,21 +149,6 @@ enum Command {
         #[arg(long)]
         record_distances: bool,
     },
-}
-
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
-enum Walk {
-    Flood,
-    Occupied,
-}
-
-impl Walk {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Flood => "flood",
-            Self::Occupied => "occupied",
-        }
-    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -354,23 +338,35 @@ fn load_segments(searcher: &Searcher, ingest: &IngestRecord) -> Result<Vec<Segme
     Ok(result)
 }
 
-fn phase(stats: &DistancePhaseStats) -> Value {
+fn containment_phase(stats: &ContainmentStats) -> Value {
+    json!({
+        "elapsed_ns": stats.elapsed.as_nanos(),
+        "point_lookups": stats.point_lookups,
+        "empty_lookups": stats.empty_lookups,
+        "stored_cells_opened": stats.stored_cells_opened,
+        "clipped_shape_refs": stats.candidates.clipped_shape_refs,
+        "document_lookups": stats.candidates.document_lookups,
+        "seen_skips": stats.candidates.seen_skips,
+        "settled_document_skips": stats.candidates.settled_document_skips,
+        "filtered_skips": stats.candidates.filtered_skips,
+        "geometry_locates": stats.geometry_locates,
+        "complete_member_contains_tests": stats.complete_member_contains_tests,
+        "documents_added": stats.documents_added,
+    })
+}
+
+fn occupied_phase(stats: &DistancePhaseStats) -> Value {
     json!({
         "elapsed_ns": stats.elapsed.as_nanos(),
         "stored_cells_opened": stats.stored_cells_opened,
-        "clipped_shape_refs": stats.clipped_shape_refs,
-        "document_lookups": stats.document_lookups,
-        "seen_skips": stats.seen_skips,
-        "settled_document_skips": stats.settled_document_skips,
-        "filtered_skips": stats.filtered_skips,
+        "clipped_shape_refs": stats.candidates.clipped_shape_refs,
+        "document_lookups": stats.candidates.document_lookups,
+        "seen_skips": stats.candidates.seen_skips,
+        "settled_document_skips": stats.candidates.settled_document_skips,
+        "filtered_skips": stats.candidates.filtered_skips,
         "edge_pairs": stats.edge_pairs,
         "edge_bound_skips": stats.edge_bound_skips,
-        "component_crossing_edges": (stats.complete_member_contains_tests == 0).then_some(stats.containment_edges),
-        "complete_member_contains_tests": stats.complete_member_contains_tests,
-        "point_lookups": stats.point_lookups,
         "range_lookups": stats.range_lookups,
-        "kd_nearest_calls": stats.kd_nearest_calls,
-        "kd_within_calls": stats.kd_within_calls,
         "geometry_locates": stats.geometry_locates,
         "stored_edge_fetches": stats.stored_edge_fetches,
         "query_contains_tests": stats.query_contains_tests,
@@ -388,17 +384,17 @@ fn phase(stats: &DistancePhaseStats) -> Value {
         "queue_pops": stats.queue_pops,
         "queue_high_water": stats.queue_high_water,
         "empty_lookups": stats.empty_lookups,
+        "precheck_sidecar_refs": stats.precheck_sidecar_refs,
+        "precheck_short_circuits": stats.precheck_short_circuits,
+        "sidecar_settled_leaves": stats.sidecar_settled_leaves,
+        "leaf_decodes": stats.leaf_decodes,
+        "rejected_positions": stats.rejected_positions,
+        "acceptance": acceptance(stats),
     })
 }
 
-fn occupied_phase(stats: &DistancePhaseStats) -> Value {
-    let mut counters = phase(stats);
-    counters["precheck_sidecar_refs"] = json!(stats.precheck_sidecar_refs);
-    counters["precheck_short_circuits"] = json!(stats.precheck_short_circuits);
-    counters["sidecar_settled_leaves"] = json!(stats.sidecar_settled_leaves);
-    counters["leaf_decodes"] = json!(stats.leaf_decodes);
-    counters["rejected_positions"] = json!(stats.rejected_positions);
-    counters["acceptance"] = json!({
+fn acceptance(stats: &DistancePhaseStats) -> Value {
+    json!({
         "hint_tests": stats.hint_tests,
         "hint_accepts": stats.hint_accepts,
         "vertex_tests": stats.vertex_tests,
@@ -422,8 +418,7 @@ fn occupied_phase(stats: &DistancePhaseStats) -> Value {
         "bulk_filtered_skips": stats.bulk_filtered_skips,
         "bulk_repeat_skips": stats.bulk_repeat_skips,
         "bulk_documents_added": stats.bulk_documents_added,
-    });
-    counters
+    })
 }
 
 fn search(
@@ -431,7 +426,6 @@ fn search(
     segments: &[Segment],
     diagnostic: bool,
     filter: Filter,
-    walk: Walk,
     docids: DocIds,
     cache: &BlockCache,
 ) -> Result<(Vec<u64>, Value)> {
@@ -497,10 +491,9 @@ fn search(
                 "segment_id": segment.id,
                 "docids_bytes": spatial.doc_ids_bytes().len(),
                 "cell_count": cells.cell_count(),
-                "containment": phase(&stats.containment),
-                "covering": phase(&stats.covering),
-                "flood": (walk == Walk::Flood).then(|| phase(&stats.flood)),
-                "occupied": (walk == Walk::Occupied).then(|| occupied_phase(&stats.occupied)),
+                "intersects_elapsed_ns": stats.intersects_elapsed.map(|elapsed| elapsed.as_nanos()),
+                "containment": containment_phase(&stats.containment),
+                "occupied": occupied_phase(&stats.occupied),
             }));
         }
     }
@@ -573,13 +566,12 @@ fn run(
     queries: &Path,
     repeats: usize,
     filter: Filter,
-    walk: Walk,
     docids: DocIds,
     blocks: bool,
     out: &Path,
 ) -> Result<()> {
-    if blocks && (walk != Walk::Occupied || !matches!(docids, DocIds::Sidecar)) {
-        return Err("blocks require the occupied walk and document sidecar".into());
+    if blocks && !matches!(docids, DocIds::Sidecar) {
+        return Err("blocks require the document sidecar".into());
     }
     if repeats == 0 {
         return Err("repeats must be positive".into());
@@ -600,21 +592,12 @@ fn run(
     let mut results = Vec::new();
     for loaded in queries {
         let started = Instant::now();
-        let query = Distance::<Sphere>::new_with_walk(
-            loaded.set,
-            loaded.radians,
-            CovererOptions::default(),
-            match walk {
-                Walk::Flood => DistanceWalk::Flood,
-                Walk::Occupied => DistanceWalk::Occupied,
-            },
-        );
+        let query = Distance::<Sphere>::new(loaded.set, loaded.radians, CovererOptions::default());
         let preparation_ns = started.elapsed().as_nanos();
-        let (expected, warmup) = search(&query, &segments, false, filter, walk, docids, &cache)?;
+        let (expected, warmup) = search(&query, &segments, false, filter, docids, &cache)?;
         let mut repetitions = Vec::new();
         for _ in 0..repeats {
-            let (actual, measurement) =
-                search(&query, &segments, false, filter, walk, docids, &cache)?;
+            let (actual, measurement) = search(&query, &segments, false, filter, docids, &cache)?;
             if actual != expected
                 || measurement["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
             {
@@ -622,8 +605,7 @@ fn run(
             }
             repetitions.push(measurement);
         }
-        let (diagnostic_ids, diagnostic) =
-            search(&query, &segments, true, filter, walk, docids, &cache)?;
+        let (diagnostic_ids, diagnostic) = search(&query, &segments, true, filter, docids, &cache)?;
         if diagnostic_ids != expected
             || diagnostic["deleted_doc_addresses"] != warmup["deleted_doc_addresses"]
         {
@@ -634,7 +616,6 @@ fn run(
         results.push(json!({
             "query": loaded.record,
             "preparation_ns": preparation_ns,
-            "flood_cover": query.flood_cover().map(|(level, cells)| json!({"level": level, "boundary_cells": cells})),
             "adaptive_query_cells": query.query_cell_count(),
             "query_hierarchy_nodes": query.query_tree_node_count(),
             "query_boundary_leaf_levels": query.query_leaf_levels(),
@@ -643,11 +624,11 @@ fn run(
             "result_sha256": file_sha256(&out.join(&filename))?,
             "repetitions": repetitions,
             "diagnostic_replay": diagnostic,
-            "occupied_walk": (walk == Walk::Occupied).then(|| json!({
+            "occupied_walk": {
                 "range_acceptance": true,
-                "initial_containment": "complete mapped members, existing origin rule",
-                "counter_scope": "interior and boundary after reverse containment",
-            })),
+                "containment": "complete mapped members, existing origin rule",
+                "counter_scope": "interior and boundary, excluding reverse containment",
+            },
             "peak_preparation_bytes": null,
             "complete_values_decoded": null,
             "candidate_intersects": null,
@@ -659,11 +640,11 @@ fn run(
     write_json(
         &out.join("run.json"),
         &json!({
-            "version": 1,
-            "walk": walk.name(),
+            "version": 2,
+            "walk": "occupied",
             "filter": filter.name(),
             "cache": "one warmup per query, repeated search on mapped segments",
-            "timing": "patched ordinary search, summed per segment; diagnostic clocks are a separate replay",
+            "timing": "ordinary search, summed per segment; diagnostic clocks are a separate replay",
             "docids": docids.name(),
             "blocks": block_report,
             "argv": std::env::args().collect::<Vec<_>>(),
@@ -1118,13 +1099,12 @@ fn main() -> Result<()> {
         Command::Run {
             dir,
             queries,
-            walk,
             filter,
             docids,
             blocks,
             repeats,
             out,
-        } => run(&dir, &queries, repeats, filter, walk, docids, blocks, &out),
+        } => run(&dir, &queries, repeats, filter, docids, blocks, &out),
         Command::Export { dir, out, ordinals } => export(&dir, &out, ordinals.as_deref()),
         Command::Reference {
             dir,

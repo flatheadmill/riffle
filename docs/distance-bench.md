@@ -1,16 +1,12 @@
 # Distance benchmark
 
-`distance-bench` compares Sphere distance walks. The existing `--walk flood`
-includes query-component containment,
-covering traversal and the uniform flood. The covering traversal already
-performs positive-distance tests. None of these is an Intersects prepass.
-
-`--walk occupied` is experimental. It keeps the covering traversal but
-searches an adaptive query hierarchy against occupied stored ranges instead
-of preparing a uniform flood. Initial containment tests complete mapped
-members using the existing origin rule. A range can be accepted if a point
-on the query is close enough to cover its enclosing cell, including clipping
-and rounding allowances. Remaining candidates still need individual tests.
+`distance-bench` measures positive-distance queries on the sphere. It searches
+occupied stored ranges against an adaptive query hierarchy. A range can be
+accepted if a point on the query is close enough to cover its enclosing cell
+(including clipping and rounding allowances), or if the range is entirely
+inside a query polygon. Remaining candidates need individual tests. A separate
+containment check finds stored polygons enclosing a query vertex by testing
+complete mapped members.
 
 Acceptance assumes every listed shape has a point in the enlarged cell.
 An edge near the cell or a correctly marked interior center is enough.
@@ -22,16 +18,10 @@ listings of the same document can hide a misplaced reference.
 Use Cargo to build ingest, merge and the benchmark:
 
 ```sh
-cargo build --release --target-dir "$ARTIFACTS/target" \
+cargo build --locked --release --target-dir "$ARTIFACTS/target" \
   --bin ingest --bin merge --bin distance-bench
 B="$ARTIFACTS/target/release"
 ```
-
-Until the spatial instrumentation is published, supply Cargo's local override:
-`--config 'patch."https://github.com/flatheadmill/tantivy.git".tantivy-spatial.path="/absolute/path/to/spatial"'`.
-The override updates Cargo.lock. Retain that resolved lock with the binary,
-then restore the repository's published lock after testing. Do not commit a
-local-override lock as though it were the published dependency pin.
 
 Keep the Cargo command, compiler version, checkout revisions, dirty diffs,
 untracked source and executable hashes in the retained run directory. A README
@@ -105,7 +95,7 @@ underscores or hyphens.
 ```sh
 "$B/distance-bench" run \
   --dir "$ARTIFACTS/fresh" --queries "$QUERIES" \
-  --walk flood --repeats 1 --out "$ARTIFACTS/fresh-run"
+  --repeats 1 --out "$ARTIFACTS/fresh-run"
 ```
 
 The output directory must not exist. Each query gets a sorted source-ordinal
@@ -122,7 +112,10 @@ segment/doc addresses as well as live source ordinals. Source identity is
 The default `--docids ignore` resolves accepted shapes to documents from
 the geometry directory. Use `--docids sidecar` to read the document ids
 directly instead. This requires a sidecar on every nonempty spatial
-segment. Flood does not use it. Compare both modes on the same index.
+segment. With `--docids sidecar --blocks`, the driver also builds lists of
+distinct document ids for bulk acceptance. Compare all three modes against
+`reference` on the same index and query manifest, using the sorted source
+ordinals rather than hit counts alone.
 
 Preparation is timed once. One untimed warmup precedes repeated search. Search
 time is the sum of per-segment calls; opening readers, identity checks, result
@@ -130,41 +123,45 @@ extraction, sorting and file serialization are outside that time. This is a
 warm mapped-index run, not a cold-cache measurement. Reader construction and
 resolver setup for each call are also outside the search timer.
 
-Headline timings are labelled "patched ordinary search". Result equivalence
-is tested, but timing equivalence with an unmodified pinned build has not yet
-been measured.
+A separate diagnostic replay must produce exactly the same IDs. Diagnostic
+clocks include counter overhead and are not the headline search timings.
 
-A separate diagnostic replay records containment, covering and the selected
-boundary phase, and must produce exactly the same IDs. The unselected boundary
-phase is null. Diagnostic clocks include counter overhead and are not the
-headline uninstrumented search timings.
-Counters count repeated operations, not unique cells or shapes. Document
-lookups, clipped-shape references and newly added documents are distinct.
-The diagnostic also counts point and range lookups, kd-tree calls, geometry
-locates, stored-edge fetches and query-containment tests. These count the named
-calls, not internal cache reads or unique geometries. Component crossing edges
-count only the initial containment loop, not every internal point-in-polygon
-operation. In the flood selector's initial loop, the crossing-edge and
-stored-edge-fetch counts coincide. Occupied containment counts complete-member
-calls instead; its internal edge fetches are not counted and component crossing
-edges is null when that helper was called. Kernel document additions include
-deleted hits under `--filter none`; result counts exclude them. Allocation peak,
-complete-value decode count and a separate Intersects result are not measured;
-those fields are null.
+The `run` command writes version 2 of `run.json`. The `walk` field is fixed
+at `"occupied"`; there is no walk selector. Each segment in
+`diagnostic_replay.segments` reports:
 
-The occupied queue counts ranges after containment and covering. Each pop
-splits, rejects, skips an already settled leaf, accepts a range or visits a
-leaf. Level counts distinguish visits, rejections and acceptances.
-`acceptance` separates inherited vertex, query node vertex and query edge
-tests. It also records the number of directory positions covered, references
-read and new documents added. The last count is part of `documents_added`,
-not in addition to it.
+- `intersects_elapsed_ns`: null for the positive distances required here.
+  There is no Intersects prepass.
+- `containment`: point lookups and complete-member containment tests.
+- `occupied`: interior and boundary range work, including bulk acceptance.
 
-With the sidecar, each accepted reference supplies a document id. Without
-it, the same reference supplies a shape, which may already have been seen.
-This can change the breakdown of skips but not the number of references
-or additions. An accepted singleton reuses the leaf precheck and does not
-count as an additional decode.
+These replace the old phase layout. There are no separate covering or flood
+records. The order of the fields is not the execution order: for all-polygon
+queries, the occupied search can settle documents before containment.
+Accordingly, `occupied_walk.containment` replaces `initial_containment`.
+The query manifest, sorted ID arrays, `reference` and `segments` formats
+are unchanged.
+
+Counters count repeated operations, not unique cells or shapes. Candidate
+counters such as `clipped_shape_refs` and `document_lookups` are fields of
+each phase. Complete-member tests do not count their internal edge fetches.
+Kernel document additions include deleted hits under `--filter none`; result
+counts exclude them. Allocation peak, complete-value decode count and a
+separate Intersects result are not measured; those fields are null.
+
+Each pop from the occupied queue splits, rejects, skips an already settled
+leaf, accepts a range or visits a leaf. Level counts distinguish visits,
+rejections and acceptances. `acceptance` separates inherited vertex, query
+node vertex, query edge and interior tests. It also records the number of
+directory positions covered, references read and new documents added. The
+last count is part of `documents_added`, not in addition to it.
+
+With the raw sidecar, each accepted reference supplies a document id.
+Without it, the same reference supplies a shape, which may already have
+been seen. An accepted singleton reuses the leaf precheck and does not
+count as an additional decode. With blocks, `bulk_list_refs` counts distinct
+list entries read and `bulk_replaced_refs` counts the raw sidecar entries
+they replace.
 
 Preserve the fresh index, merge a copy, then repeat against the copy. Use the
 same recorded binary and manifests and compare the ordinal arrays. Timings

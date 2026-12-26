@@ -424,6 +424,9 @@ fn query_arg_infallible(inp: &str) -> JResult<&str, Option<UserInputAst>> {
         return Ok((inp, (Some(UserInputAst::empty_query()), Vec::new())));
     }
     let (inp, (inner, mut errors)) = ast_infallible(inp)?;
+    for error in &mut errors {
+        error.message = format!("$query: {}", error.message);
+    }
     let (inp, _) = space0_infallible(inp)?;
     let (inp, (closing, mut closing_errors)) =
         opt_i_err(char(')'), "expected ')' after $query")(inp)?;
@@ -539,7 +542,9 @@ fn spatial_failure<'a>(
     Ok((
         "",
         (
-            None,
+            Some(UserInputLeaf::InvalidExtension {
+                message: message.to_owned(),
+            }),
             vec![LenientErrorInternal {
                 pos,
                 message: message.to_string(),
@@ -558,7 +563,15 @@ fn spatial_infallible(inp: &str) -> JResult<&str, Option<UserInputLeaf>> {
         if !matches!(predicate, SpatialPredicateKind::Knn(_)) && query_arg_start(inp).is_ok() {
             let (inp, (inner, errors)) = query_arg_infallible(inp)?;
             let Some(inner) = inner else {
-                return Ok((inp, (None, errors)));
+                return Ok((
+                    inp,
+                    (
+                        Some(UserInputLeaf::InvalidExtension {
+                            message: "invalid $query".into(),
+                        }),
+                        errors,
+                    ),
+                ));
             };
             (inp, Vec::new(), Some(Box::new(inner)), errors)
         } else {
@@ -599,6 +612,60 @@ fn spatial_infallible(inp: &str) -> JResult<&str, Option<UserInputLeaf>> {
     ))
 }
 
+// This precondition runs only at a term, never in a quoted value or regex.
+// Reserve unknown adjacent calls too: ordinary parsing can consume their
+// name and argument as two unrelated clauses.
+fn reserved_call(inp: &str) -> IResult<&str, &str> {
+    let (rest, name) = recognize(tuple((
+        char('$'),
+        satisfy(|c| c.is_ascii_alphabetic() || c == '_'),
+        many0(satisfy(|c| c.is_ascii_alphanumeric() || c == '_')),
+    )))(inp)?;
+    if rest.starts_with('(') || (name == "$fuzzy" && rest.trim_start().starts_with('(')) {
+        Ok((rest, name))
+    } else {
+        Err(nom::Err::Error(Error::new(inp, ErrorKind::Tag)))
+    }
+}
+
+fn extension(inp: &str) -> IResult<&str, UserInputLeaf> {
+    reserved_call(inp)?;
+    cut(map(
+        delimited(
+            tuple((tag("$fuzzy("), multispace0)),
+            verify(simple_term, |(delimiter, _)| *delimiter != Delimiter::None),
+            tuple((multispace0, char(')'))),
+        ),
+        |(_, text)| UserInputLeaf::Fuzzy { field: None, text },
+    ))(inp)
+}
+
+fn extension_infallible(inp: &str) -> JResult<&str, Option<UserInputLeaf>> {
+    match extension(inp) {
+        Ok((rest, leaf)) => Ok((rest, (Some(leaf), Vec::new()))),
+        Err(_) => {
+            let (_, name) = reserved_call(inp).expect("reserved call precondition");
+            let message = if name == "$fuzzy" {
+                "expected $fuzzy(\"text\") with one quoted argument".to_owned()
+            } else {
+                format!("unknown extension {name}")
+            };
+            Ok((
+                "",
+                (
+                    Some(UserInputLeaf::InvalidExtension {
+                        message: message.clone(),
+                    }),
+                    vec![LenientErrorInternal {
+                        pos: inp.len(),
+                        message,
+                    }],
+                ),
+            ))
+        }
+    }
+}
+
 fn literal(inp: &str) -> IResult<&str, UserInputAst> {
     // * alone is already parsed by our caller, so if `exists` succeed, we can be confident
     // something (a field name) got parsed before
@@ -606,7 +673,15 @@ fn literal(inp: &str) -> IResult<&str, UserInputAst> {
         map(
             tuple((
                 opt(field_name),
-                alt((range, set, exists, regex, spatial, term_or_phrase)),
+                alt((
+                    range,
+                    set,
+                    exists,
+                    regex,
+                    spatial,
+                    extension,
+                    term_or_phrase,
+                )),
             )),
             |(field_name, leaf): (Option<String>, UserInputLeaf)| leaf.set_field(field_name).into(),
         ),
@@ -639,6 +714,13 @@ fn literal_no_group_infallible(inp: &str) -> JResult<&str, Option<UserInputAst>>
                             peek(|inp| spatial_start(inp).map_err(|error| error.map(|_| ()))),
                         ),
                         spatial_infallible,
+                    ),
+                    (
+                        value(
+                            (),
+                            peek(|inp| reserved_call(inp).map_err(|error| error.map(|_| ()))),
+                        ),
+                        extension_infallible,
                     ),
                 ),
                 delimited_infallible(space0_infallible, term_or_phrase_infallible, nothing),
@@ -1104,7 +1186,7 @@ fn boosted_leaf(inp: &str) -> IResult<&str, UserInputAst> {
     map(
         tuple((leaf, fallible(boost))),
         |(leaf, boost_opt)| match boost_opt {
-            Some(boost) if (boost - 1.0).abs() > f64::EPSILON => {
+            Some(boost) if (boost - 1.0).abs() > f64::EPSILON || leaf.has_local_fuzzy() => {
                 UserInputAst::Boost(Box::new(leaf), boost.into())
             }
             _ => leaf,
@@ -1116,10 +1198,15 @@ fn boosted_leaf_infallible(inp: &str) -> JResult<&str, Option<UserInputAst>> {
     map(
         tuple_infallible((leaf_infallible, boost)),
         |((leaf, boost_opt), error)| match boost_opt {
-            Some(boost) if (boost - 1.0).abs() > f64::EPSILON => (
-                leaf.map(|leaf| UserInputAst::Boost(Box::new(leaf), boost.into())),
-                error,
-            ),
+            Some(boost)
+                if (boost - 1.0).abs() > f64::EPSILON
+                    || leaf.as_ref().is_some_and(UserInputAst::has_local_fuzzy) =>
+            {
+                (
+                    leaf.map(|leaf| UserInputAst::Boost(Box::new(leaf), boost.into())),
+                    error,
+                )
+            }
             _ => (leaf, error),
         },
     )(inp)
@@ -1156,8 +1243,9 @@ enum BinaryOperand {
 
 fn binary_operand(inp: &str) -> IResult<&str, BinaryOperand> {
     alt((
-        value(BinaryOperand::And, tag("AND ")),
-        value(BinaryOperand::Or, tag("OR ")),
+        // Accept line breaks after operators in multiline structural queries.
+        value(BinaryOperand::And, terminated(tag("AND"), multispace1)),
+        value(BinaryOperand::Or, terminated(tag("OR"), multispace1)),
     ))(inp)
 }
 
@@ -1388,11 +1476,28 @@ pub fn parse_to_ast_lenient(query_str: &str) -> (UserInputAst, Vec<LenientError>
     }
 
     // convert end-based index to start-based index.
-    let errors = errors
+    let errors: Vec<_> = errors
         .into_iter()
         .map(|internal_error| LenientError::from_internal(internal_error, query_str.len()))
         .collect();
 
+    // A partially recovered extension must never become an executable
+    // query under exclusion, even through the public AST route.
+    // When recovery stops at e.g. an extra ')' the rest has no reliable
+    // lexical context. Do not publish a surviving prefix if a call may have
+    // been lost there. Successfully parsed literals and regexes are untouched.
+    let lost_call = left
+        .match_indices('$')
+        .any(|(i, _)| reserved_call(&left[i..]).is_ok() || spatial_start(&left[i..]).is_ok());
+    if !errors.is_empty() && (res.has_extension() || lost_call) {
+        return (
+            UserInputLeaf::InvalidExtension {
+                message: errors[0].message.clone(),
+            }
+            .into(),
+            errors,
+        );
+    }
     (rewrite_ast(res), errors)
 }
 
@@ -1414,6 +1519,7 @@ fn rewrite_ast(mut input: UserInputAst) -> UserInputAst {
         }
         UserInputAst::Clause(_) => {}
     }
+    let preserve_placement = input.has_local_fuzzy();
     if let UserInputAst::Clause(sub_clauses) = &mut input {
         // call rewrite_ast recursively on children clauses if applicable
         let mut new_clauses = Vec::with_capacity(sub_clauses.len());
@@ -1422,6 +1528,12 @@ fn rewrite_ast(mut input: UserInputAst) -> UserInputAst {
             new_clauses.push((occur, rewritten_clause));
         }
         *sub_clauses = new_clauses;
+
+        // Duplicate calls and optional singleton groups are placement
+        // errors. Let the resolver see the original occurrence tree.
+        if preserve_placement {
+            return input;
+        }
 
         // remove duplicate child clauses
         // e.g. (+a +b) OR (+c +d) OR (+a +b)  => (+a +b) OR (+c +d)

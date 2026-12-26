@@ -109,7 +109,7 @@ fn direct(
     })
 }
 
-// The application query uses a different walk. Keep this adapter local to the benchmark.
+// Keep the benchmark's block cache and live-filter choices local to this adapter.
 #[derive(Clone)]
 struct Occupied {
     field: Field,
@@ -127,12 +127,7 @@ impl fmt::Debug for Occupied {
 
 impl Occupied {
     fn prepare(&self) -> Distance<Sphere> {
-        Distance::new_with_walk(
-            self.set.clone(),
-            self.radians,
-            CovererOptions::default(),
-            DistanceWalk::Occupied,
-        )
+        Distance::new(self.set.clone(), self.radians, CovererOptions::default())
     }
 }
 
@@ -371,7 +366,6 @@ pub(super) fn run(args: Args) -> Result<()> {
             &lines.0,
             false,
             args.filter,
-            Walk::Occupied,
             DocIds::Sidecar,
             &BlockCache::default(),
         )?;
