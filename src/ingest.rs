@@ -10,9 +10,10 @@ use std::path::Path;
 
 use clap::Parser;
 use riffle::{create_opaque_index, open_opaque_index};
+use tantivy::directory::MmapDirectory;
 use tantivy::indexer::NoMergePolicy;
 use tantivy::schema::{JsonObjectOptions, OwnedValue, Schema, FAST, INDEXED, STORED, STRING, TEXT};
-use tantivy::{IndexWriter, TantivyDocument};
+use tantivy::{Index, IndexWriter, TantivyDocument};
 
 #[path = "distance_bench/support.rs"]
 #[allow(dead_code)]
@@ -177,7 +178,8 @@ fn main() -> bench_support::Result<()> {
         fs::create_dir_all(&args.dir)?;
     }
 
-    let index = if open_opaque_index(&args.dir).is_ok() {
+    // A plugin mismatch is an open error, not a reason to attempt creation.
+    let index = if Index::exists(&MmapDirectory::open(&args.dir)?)? {
         open_opaque_index(&args.dir)?
     } else {
         create_opaque_index(&args.dir, schema.clone())?
