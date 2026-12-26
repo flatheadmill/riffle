@@ -11,6 +11,22 @@ use super::Result;
 
 const SD: &str = "f108a6f65c5162016e58c10e494f990753a4e53ad00442facbeb86d9df5272e5";
 const MI: &str = "d31dce2defeab1ea3f9b1d4b499faf3e2474b814810e47797bce6deef938a1f0";
+const US: &str = "e87f626315abd5218113af495838480aeb74af03566c3d6969036506858686e8";
+
+// Independently observed in Michigan and in the fenced US query, in source-ID order.
+const I75_TOWNS: &[&str] = &[
+    "osm:n10865643397",
+    "osm:n153891969",
+    "osm:n153898167",
+    "osm:n153962719",
+    "osm:n154092311",
+    "osm:n154165762",
+    "osm:n154179949",
+    "osm:n154293684",
+    "osm:n154321746",
+    "osm:n9162325988",
+];
+
 const PARK: &str = "shape:polygon AND tags.leisure:park";
 const FUZZY: &str = r#"shape:polygon AND tags.leisure:park AND label:$fuzzy("Riversdie Park")"#;
 const RIVER: &str = r#"shape:line AND tags.waterway:river AND name:"James River""#;
@@ -62,10 +78,16 @@ impl Profile {
         );
     }
 
-    fn source_ids(&mut self, query: &str, ids: &[&str]) {
+    fn source_ids(&mut self, query: &str, ids: &[&str], max_candidates: Option<usize>) {
+        let bound = max_candidates.map(|n| n.to_string());
+        let mut options = Vec::new();
+        if let Some(max) = bound.as_deref() {
+            options.extend(["--max-candidates", max]);
+        }
+        options.extend(["--limit", "11"]);
         self.add(
             query,
-            &["--max-candidates", "103", "--limit", "11"],
+            &options,
             Expect::SourceIds(ids.iter().map(|s| s.to_string()).collect()),
         );
     }
@@ -85,6 +107,7 @@ impl Profile {
         let name = match source {
             SD => "south-dakota-251010",
             MI => "michigan-251010",
+            US => "us-251112",
             _ => "snapshot",
         };
         let mut profile = Profile {
@@ -98,7 +121,7 @@ impl Profile {
                 .ok_or("missing admitted count")?,
         );
         // Small caller-supplied replay manifests need not have a shape ledger.
-        if matches!(source, SD | MI)
+        if matches!(source, SD | MI | US)
             && !["line", "point", "polygon"]
                 .iter()
                 .all(|s| conversion["shapes"][*s].is_u64())
@@ -119,32 +142,22 @@ impl Profile {
         let towns =
             format!("shape:point AND tags.place:town AND geometry:$within(1km, $query({HIGHWAY}))");
         match source {
+            US => profile.united_states(),
             MI => {
+                let bound = 103;
                 profile.source_ids(
                     r#"shape:point AND tags.place:city AND label:$fuzzy("Detriot")"#,
                     &["osm:n18994998"],
+                    Some(bound),
                 );
-                profile.source_ids(
-                    &towns.replace("I 90", "I 75"),
-                    &[
-                        "osm:n10865643397",
-                        "osm:n153891969",
-                        "osm:n153898167",
-                        "osm:n153962719",
-                        "osm:n154092311",
-                        "osm:n154165762",
-                        "osm:n154179949",
-                        "osm:n154293684",
-                        "osm:n154321746",
-                        "osm:n9162325988",
-                    ],
-                );
+                profile.source_ids(&towns.replace("I 90", "I 75"), I75_TOWNS, Some(bound));
                 let grand = join.replace("Jmaes River", "Grrand River");
                 profile.source_ids(
                     &grand,
                     &["osm:w32728596", "osm:w493609623", "osm:w53332627"],
+                    Some(bound),
                 );
-                profile.refusal(&grand, 103, 102);
+                profile.refusal(&grand, bound, bound - 1);
             }
             SD => profile.south_dakota(&join, &towns),
             _ => {
@@ -155,6 +168,31 @@ impl Profile {
             }
         }
         Ok(profile)
+    }
+
+    fn united_states(&mut self) {
+        let cities = "shape:point AND tags.place:city";
+        let towns = "shape:point AND tags.place:town";
+        let i75 = r#"shape:line AND tags.highway:motorway AND route_ref:"I 75""#;
+        self.count(cities, 1_063);
+        self.count(towns, 6_542);
+        self.count(HIGHWAY, 8_454);
+        self.count(i75, 5_879);
+        self.source_ids(r#"source_id:"osm:n18994998""#, &["osm:n18994998"], None);
+
+        let san_francisco = format!(r#"{cities} AND label:$fuzzy("San Fransisco")"#);
+        self.source_ids(
+            &san_francisco,
+            &["osm:n26819236", "osm:n150938939"],
+            Some(2),
+        );
+        self.refusal(&san_francisco, 2, 1);
+
+        // This four-vertex geodesic fence is not a state boundary. Apply it to both scopes.
+        let fence = "geometry:$intersects(-90.5 41.5, -82 41.5, -82 48.5, -90.5 48.5)";
+        let regional =
+            format!("{towns} AND {fence} AND geometry:$within(1km, $query({i75} AND {fence}))");
+        self.source_ids(&regional, I75_TOWNS, None);
     }
 
     fn south_dakota(&mut self, join: &str, towns: &str) {
@@ -227,7 +265,7 @@ impl Profile {
                     result.status.code() == Some(1)
                         && stdout.is_empty()
                         && stderr.contains(&format!("has {candidates} candidates"))
-                        && stderr.contains(&format!("{bound}-candidate bound"))
+                        && stderr.contains(&format!("explicit {bound}-candidate bound"))
                 }
                 _ if !ok => false,
                 Expect::Count(n) => stdout.trim().parse::<u64>()? == *n,
@@ -284,5 +322,60 @@ impl Profile {
             answers.push(json!({"status":result.status.code(), "stdout":stdout, "stderr":stderr}));
         }
         Ok(Value::Array(answers))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn us_profile_keeps_fuzzy_bounds_local_and_fences_both_populations() -> Result<()> {
+        let mut manifest = json!({
+            "source_sha256":"e87f626315abd5218113af495838480aeb74af03566c3d6969036506858686e8",
+            "counts":{"admitted":191_930_881},
+        });
+        assert!(Profile::new(&manifest).is_err());
+        manifest["shapes"] = json!({"point":42_212_969,"line":58_818_225,"polygon":90_899_687});
+        let profile = Profile::new(&manifest)?;
+        assert_eq!(profile.name, "us-251112");
+        let probes = &profile.probes;
+        assert_eq!(probes.len(), 12);
+        for (probe, count) in probes[4..8].iter().zip([1063, 6542, 8454, 5879]) {
+            assert!(matches!(probe.expect, Expect::Count(n) if n == count));
+        }
+        let detroit = &probes[8];
+        assert_eq!(detroit.args[4], r#"source_id:"osm:n18994998""#);
+        assert_eq!(detroit.args[5..], ["--limit", "11"]);
+        let fuzzy = &probes[9];
+        assert_eq!(
+            fuzzy.args[4],
+            r#"shape:point AND tags.place:city AND label:$fuzzy("San Fransisco")"#
+        );
+        assert_eq!(fuzzy.args[5..], ["--max-candidates", "2", "--limit", "11"]);
+        assert_eq!(
+            serde_json::to_value(&fuzzy.expect)?,
+            json!({"source_ids":["osm:n26819236","osm:n150938939"]})
+        );
+        let refusal = &probes[10];
+        assert_eq!(refusal.args[4], fuzzy.args[4]);
+        assert_eq!(refusal.args[5..], ["--max-candidates", "1"]);
+        assert!(matches!(
+            refusal.expect,
+            Expect::Refusal {
+                candidates: 2,
+                bound: 1
+            }
+        ));
+        let regional = &probes[11];
+        assert_eq!(regional.args[5..], ["--limit", "11"]);
+        let (outer, inner) = regional.args[4].split_once("$query(").unwrap();
+        for scope in [outer, inner] {
+            assert!(
+                scope.contains("geometry:$intersects(-90.5 41.5, -82 41.5, -82 48.5, -90.5 48.5)")
+            );
+        }
+        assert!(matches!(&regional.expect, Expect::SourceIds(ids) if ids.len()==10));
+        Ok(())
     }
 }
