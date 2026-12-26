@@ -127,9 +127,9 @@ fn bounds_ring([lo, hi]: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
 
 impl Query for SpatialQuery {
     fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let searcher = scoring
-            .searcher()
-            .expect("searcher required for spatial query");
+        let searcher = scoring.searcher().ok_or_else(|| {
+            tantivy::TantivyError::InvalidArgument("searcher required for spatial query".into())
+        })?;
         let index = field_index(&searcher.index().schema(), self.field)?;
         let geometry = match &self.geometry {
             SourceGeometry::Coordinates(coordinates) => GeometryInput::Coordinates(coordinates),

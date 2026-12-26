@@ -304,9 +304,13 @@ fn test_spatial_inputs_use_parser_settings() {
                 ] {
                     let (query, errors) = parser
                         .parse_query_lenient(&format!("geometry:$within(1km, $query({text}))"));
-                    let (_, inner) = join_inputs(query.as_ref());
                     let (standalone, expected_errors) = parser.parse_query_lenient(text);
                     assert_eq!(errors, expected_errors, "{text}");
+                    if !errors.is_empty() {
+                        assert!(query.is::<tantivy::query::EmptyQuery>());
+                        continue;
+                    }
+                    let (_, inner) = join_inputs(query.as_ref());
                     assert_eq!(format!("{inner:?}"), format!("{standalone:?}"), "{text}");
                 }
             }

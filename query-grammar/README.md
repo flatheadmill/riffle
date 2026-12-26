@@ -11,13 +11,19 @@ Callers can inspect and modify that child before building an executable query.
 It is serialized as a nested AST object; earlier versions stored query text.
 Literal geometry has `inner_query: None`, serialized as `null`.
 
-Both parser entry points parse query arguments recursively. Strict parsing
-accepts whitespace between a function name and its opening parenthesis and
-rejects malformed spatial calls. Lenient parsing reports errors and preserves
-the inner query when its boundary can be identified. If invalid parameters or
-an unfinished expression prevent finding that boundary, it discards the
-malformed call and the remaining input. When only the call's closing parenthesis
-is missing after a complete query argument, later clauses can still be parsed.
+Both parser entry points parse query arguments recursively. Spatial calls
+retain their legacy allowance for whitespace before the opening parenthesis.
+New operators reserve an adjacent unquoted call at a term position; quoted
+literals and regexes retain their own rules. A line break can separate
+`AND` or `OR` from its operand.
+
+`label:$fuzzy("Riversdie Park")` produces a `UserInputLeaf::Fuzzy`. Only
+the engine can bind the explicit field to a registered label family.
+Rewriting retains local fuzzy occurrences and their boosts for validation;
+field groups cannot supply or shadow a fuzzy field. Unknown and malformed
+calls fail strictly. Lenient syntax recovery on an extension returns
+diagnostics and a non-executable `InvalidExtension` marker rather than
+dropping the call and widening the surviving query.
 
 The grammar recognizes spatial syntax independently of execution support.
 The query engine decides which predicates are supported by each surface.

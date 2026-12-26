@@ -171,15 +171,17 @@ fn delete(dir: &Path, source: &str) {
     writer.wait_merging_threads().unwrap();
 }
 
-fn remove_witnesses(dir: &Path) {
+fn remove_witnesses(dir: &Path, river_count: usize) {
     let original = search(dir, JAMES, &[]);
     assert_eq!(original.len(), 1);
     delete(dir, "osm:w324923313");
+    fuzzy_language::remaining_witnesses(dir, river_count - 1, 1);
     assert_eq!(original, search(dir, JAMES, &[]));
     assert!(search(dir, &JAMES.replace("200ft", "90ft"), &[]).is_empty());
     compact(dir);
     assert_eq!(original, search(dir, JAMES, &[]));
     delete(dir, "osm:w219666055");
+    fuzzy_language::remaining_witnesses(dir, river_count - 2, 0);
     assert!(search(dir, JAMES, &[]).is_empty());
     assert_eq!(original, search(dir, "representation_id:a1140129908", &[]));
 }
@@ -190,7 +192,7 @@ fn deletion_requires_both_witnesses() {
     let dir = root.path().join("index");
     stage(root.path(), REPLAY);
     records(build(&dir, &["--batch-size", "2"]));
-    remove_witnesses(&dir);
+    remove_witnesses(&dir, 2);
 }
 
 fn point(id: u64, tags: Value) -> String {
@@ -297,5 +299,8 @@ fn statewide_witness_deletion() {
         assert!(entry.file_type().unwrap().is_file());
         fs::copy(entry.path(), root.path().join(entry.file_name())).unwrap();
     }
-    remove_witnesses(root.path());
+    remove_witnesses(root.path(), 45);
 }
+
+#[path = "named_places/fuzzy.rs"]
+mod fuzzy_language;

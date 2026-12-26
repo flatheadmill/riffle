@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use riffle::fuzzy::{self, Fields as FuzzyFields, FOLDED_NAME_TOKENIZER, NAME_TOKENIZER};
-use riffle::query::QueryParser;
+use riffle::query::{QueryParser, QueryPlan};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -53,6 +53,7 @@ enum Command {
         dir: PathBuf,
         #[arg(long, default_value = "*")]
         query: String,
+        /// Legacy typed outer ranking; prefer label:$fuzzy("...") in --query.
         #[arg(long)]
         fuzzy: Option<String>,
         /// Count a parsed query without retrieving hits.
@@ -60,8 +61,12 @@ enum Command {
         count: bool,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Maximum posting candidates to verify per fuzzy document scope.
         #[arg(long, default_value_t = 10_000)]
         max_candidates: usize,
+        /// Separate retrieval bound for ordinary root hits (does not affect --count).
+        #[arg(long, default_value_t = 10_000)]
+        max_results: usize,
     },
 }
 
@@ -80,7 +85,16 @@ fn main() -> Result<()> {
             count,
             limit,
             max_candidates,
-        } => search(&dir, &query, fuzzy.as_deref(), count, limit, max_candidates),
+            max_results,
+        } => search(
+            &dir,
+            &query,
+            fuzzy.as_deref(),
+            count,
+            limit,
+            max_candidates,
+            max_results,
+        ),
     }
 }
 
@@ -460,9 +474,10 @@ fn search(
     count: bool,
     limit: usize,
     max_candidates: usize,
+    max_results: usize,
 ) -> Result<()> {
-    if limit == 0 || max_candidates == 0 {
-        return Err("limit and max_candidates must be positive".into());
+    if limit == 0 || max_candidates == 0 || max_results == 0 {
+        return Err("limit, max_candidates and max_results must be positive".into());
     }
     if !dir.join(RECEIPT).is_file() {
         return Err("missing completed corpus ingest".into());
@@ -474,15 +489,20 @@ fn search(
     }
     fuzzy::register_tokenizers(&index);
     let searcher = index.reader()?.searcher();
-    let parser = QueryParser::for_index(&index, vec![fields.names.canonical]);
-    let query = parser.parse_query(query)?;
+    let mut parser = QueryParser::for_index(&index, vec![fields.names.canonical]);
+    parser.register_fuzzy(fields.names, max_candidates)?;
+    let plan = parser.parse_plan(query)?;
     if count {
-        println!("{}", searcher.search(query.as_ref(), &Count)?);
+        println!("{}", searcher.search(&*plan.into_query(), &Count)?);
         return Ok(());
     }
     let mut out = std::io::stdout().lock();
-    if let Some(input) = input {
-        let result = fuzzy::search(
+    let result = match (plan, input) {
+        (QueryPlan::Fuzzy(_), Some(_)) => {
+            return Err("cannot combine --fuzzy with a root $fuzzy".into())
+        }
+        (QueryPlan::Fuzzy(plan), None) => plan.search(&searcher, limit)?,
+        (QueryPlan::Ordinary(query), Some(input)) => fuzzy::search(
             &index,
             &searcher,
             fields.names,
@@ -490,39 +510,41 @@ fn search(
             Some(query),
             limit,
             max_candidates,
-        )?;
-        writeln!(
-            out,
-            "{}",
-            json!({"candidates":result.candidates, "returned":result.hits.len()})
-        )?;
-        for hit in result.hits {
+        )?,
+        (QueryPlan::Ordinary(query), None) => {
+            let addresses = fuzzy::bounded_matches(&searcher, query.as_ref(), max_results)?;
+            let mut hits = Vec::with_capacity(addresses.len());
+            for addr in addresses {
+                let doc: TantivyDocument = searcher.doc(addr)?;
+                let id = doc
+                    .get_first(fields.names.identity)
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing source ID")?;
+                hits.push((id.to_owned(), addr));
+            }
+            hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             writeln!(
                 out,
                 "{}",
-                render(&searcher.doc(hit.address)?, fields, Some(&hit))?
+                json!({"candidates":hits.len(),"returned":hits.len().min(limit)})
             )?;
+            for (_, addr) in hits.into_iter().take(limit) {
+                writeln!(out, "{}", render(&searcher.doc(addr)?, fields, None)?)?;
+            }
+            return Ok(());
         }
-    } else {
-        let addresses = fuzzy::bounded_matches(&searcher, query.as_ref(), max_candidates)?;
-        let mut hits = Vec::with_capacity(addresses.len());
-        for addr in addresses {
-            let doc: TantivyDocument = searcher.doc(addr)?;
-            let id = doc
-                .get_first(fields.names.identity)
-                .and_then(|v| v.as_str())
-                .ok_or("missing source ID")?;
-            hits.push((id.to_owned(), addr));
-        }
-        hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    };
+    writeln!(
+        out,
+        "{}",
+        json!({"candidates":result.candidates, "returned":result.hits.len()})
+    )?;
+    for hit in result.hits {
         writeln!(
             out,
             "{}",
-            json!({"candidates":hits.len(), "returned":hits.len().min(limit)})
+            render(&searcher.doc(hit.address)?, fields, Some(&hit))?
         )?;
-        for (_, addr) in hits.into_iter().take(limit) {
-            writeln!(out, "{}", render(&searcher.doc(addr)?, fields, None)?)?;
-        }
     }
     Ok(())
 }

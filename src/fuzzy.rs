@@ -3,13 +3,19 @@
 use std::cmp::Ordering;
 
 use tantivy::collector::{Collector, SegmentCollector};
-use tantivy::query::{BooleanQuery, DisjunctionMaxQuery, FuzzyTermQuery, Query, TermQuery};
+use tantivy::query::{
+    BooleanQuery, DisjunctionMaxQuery, EnableScoring, FuzzyTermQuery, Query, TermQuery, Weight,
+};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream,
+    TokenizerManager,
 };
 use tantivy::{DocAddress, DocId, Index, Score, Searcher, SegmentOrdinal, SegmentReader, Term};
 
+/// SimpleTokenizer tokens are measured in UTF-8 bytes before lowercasing.
+pub const MAX_TOKEN_BYTES: usize = 255;
+pub const MAX_QUERY_TOKENS: usize = 32;
 pub const NAME_TOKENIZER: &str = "riffle_name_v1";
 pub const FOLDED_NAME_TOKENIZER: &str = "riffle_name_folded_v1";
 
@@ -112,11 +118,11 @@ impl SegmentCollector for BoundedSegmentCollector {
 
 pub fn register_tokenizers(index: &Index) {
     let canonical = TextAnalyzer::builder(SimpleTokenizer::default())
-        .filter(RemoveLongFilter::limit(256))
+        .filter(RemoveLongFilter::limit(MAX_TOKEN_BYTES + 1))
         .filter(LowerCaser)
         .build();
     let folded = TextAnalyzer::builder(SimpleTokenizer::default())
-        .filter(RemoveLongFilter::limit(256))
+        .filter(RemoveLongFilter::limit(MAX_TOKEN_BYTES + 1))
         .filter(LowerCaser)
         .filter(AsciiFoldingFilter)
         .build();
@@ -132,59 +138,96 @@ pub fn adaptive_distance(token: &str) -> u8 {
     }
 }
 
-/// Search a complete, explicitly bounded fuzzy candidate population.
-///
-/// The optional filter participates in candidate generation. A result broader
-/// than `max_candidates` is refused rather than partially ranked.
-pub fn search(
-    index: &Index,
-    searcher: &Searcher,
+/// One validated label operation. Neither its posting approximation nor its
+/// unverified filter can be extracted as public document membership.
+#[derive(Clone, Debug)]
+pub(crate) struct Prepared {
     fields: Fields,
-    input: &str,
-    filter: Option<Box<dyn Query>>,
-    limit: usize,
+    canonical: Vec<String>,
+    folded: Vec<String>,
     max_candidates: usize,
-) -> tantivy::Result<SearchResult> {
-    if limit == 0 || max_candidates == 0 {
-        return Err(tantivy::TantivyError::InvalidArgument(
-            "limit and max_candidates must be positive".to_string(),
-        ));
+    path: String,
+}
+
+impl Prepared {
+    pub(crate) fn new(
+        tokenizers: &TokenizerManager,
+        fields: Fields,
+        input: &str,
+        max_candidates: usize,
+        path: String,
+    ) -> tantivy::Result<Self> {
+        use tantivy::TantivyError::InvalidArgument;
+        if max_candidates == 0 {
+            return Err(InvalidArgument("max_candidates must be positive".into()));
+        }
+        // Inspect tokens before RemoveLongFilter can turn a malformed query into
+        // a valid but broader one. Count repetitions before deduplicating postings.
+        let mut simple = TextAnalyzer::from(SimpleTokenizer::default());
+        let mut stream = simple.token_stream(input);
+        let mut count = 0;
+        while stream.advance() {
+            count += 1;
+            if count > MAX_QUERY_TOKENS {
+                return Err(InvalidArgument(format!(
+                    "$fuzzy accepts at most {MAX_QUERY_TOKENS} tokens"
+                )));
+            }
+            if stream.token().text.len() > MAX_TOKEN_BYTES {
+                return Err(InvalidArgument(format!(
+                    "$fuzzy token exceeds {MAX_TOKEN_BYTES} bytes"
+                )));
+            }
+        }
+        if count == 0 {
+            return Err(InvalidArgument("$fuzzy has no searchable tokens".into()));
+        }
+        let canonical = analyze(tokenizers, NAME_TOKENIZER, input)?;
+        let folded = analyze(tokenizers, FOLDED_NAME_TOKENIZER, input)?;
+        if canonical.len() != count || folded.len() != count {
+            return Err(InvalidArgument("incompatible fuzzy analyzers".into()));
+        }
+        Ok(Self {
+            fields,
+            canonical,
+            folded,
+            max_candidates,
+            path,
+        })
     }
 
-    let canonical = analyze(index, NAME_TOKENIZER, input)?;
-    let folded = analyze(index, FOLDED_NAME_TOKENIZER, input)?;
-    if canonical.is_empty() {
-        return Err(tantivy::TantivyError::InvalidArgument(
-            "name query has no searchable tokens".to_string(),
-        ));
+    pub(crate) fn compile(self, filter: Option<Box<dyn Query>>) -> Plan {
+        let postings = name_query(self.fields, &self.canonical, &self.folded);
+        let candidates = match filter {
+            Some(filter) => {
+                Box::new(BooleanQuery::intersection(vec![postings, filter])) as Box<dyn Query>
+            }
+            None => postings,
+        };
+        Plan {
+            operation: self,
+            candidates,
+        }
     }
 
-    let mut clauses = vec![name_query(fields, &canonical, &folded)];
-    if let Some(filter) = filter {
-        clauses.push(filter);
-    }
-    let query = BooleanQuery::intersection(clauses);
-    let addresses = bounded_matches(searcher, &query, max_candidates)?;
-    let candidates = addresses.len();
-    let mut hits = Vec::with_capacity(candidates);
-    for address in addresses {
+    fn witness(&self, searcher: &Searcher, address: DocAddress) -> tantivy::Result<Option<Hit>> {
         use tantivy::schema::Value;
         let doc: tantivy::TantivyDocument = searcher.doc(address)?;
-        let source_id = stored_text(&doc, fields.identity).ok_or_else(|| {
+        let source_id = stored_text(&doc, self.fields.identity).ok_or_else(|| {
             tantivy::TantivyError::InvalidArgument("missing stored source identity".into())
         })?;
         // Postings can combine tokens from different aliases. Require a
         // single stored value and analyzer to witness the entire query.
         let mut best = None;
-        for label in doc.get_all(fields.stored) {
+        for label in doc.get_all(self.fields.stored) {
             let name = label.as_str().ok_or_else(|| {
                 tantivy::TantivyError::InvalidArgument("invalid stored label".into())
             })?;
             for (tokenizer, tokens, is_folded) in [
-                (NAME_TOKENIZER, &canonical, false),
-                (FOLDED_NAME_TOKENIZER, &folded, true),
+                (NAME_TOKENIZER, &self.canonical, false),
+                (FOLDED_NAME_TOKENIZER, &self.folded, true),
             ] {
-                let candidate = analyze(index, tokenizer, name)?;
+                let candidate = analyze(searcher.index().tokenizers(), tokenizer, name)?;
                 if let Some(edit_distance) = token_cost(tokens, &candidate) {
                     let hit = Hit {
                         address,
@@ -203,12 +246,135 @@ pub fn search(
                 }
             }
         }
-        hits.extend(best);
+        Ok(best)
+    }
+}
+
+/// A complete document scope. Ranking is optional and never enters a join.
+#[derive(Debug)]
+pub struct Plan {
+    operation: Prepared,
+    candidates: Box<dyn Query>,
+}
+
+impl Clone for Plan {
+    fn clone(&self) -> Self {
+        Self {
+            operation: self.operation.clone(),
+            candidates: self.candidates.box_clone(),
+        }
+    }
+}
+
+impl Plan {
+    fn verify(&self, searcher: &Searcher) -> tantivy::Result<SearchResult> {
+        let addresses = collect_candidates(
+            searcher,
+            &*self.candidates,
+            self.operation.max_candidates,
+            &self.operation.path,
+        )?;
+        let candidates = addresses.len();
+        let mut hits = Vec::with_capacity(candidates);
+        for address in addresses {
+            hits.extend(self.operation.witness(searcher, address)?);
+        }
+        Ok(SearchResult { candidates, hits })
     }
 
-    hits.sort_by(compare_hits);
-    hits.truncate(limit);
-    Ok(SearchResult { candidates, hits })
+    /// Order all verified hits by lexical evidence before applying the result limit.
+    pub fn search(&self, searcher: &Searcher, limit: usize) -> tantivy::Result<SearchResult> {
+        if limit == 0 {
+            return Err(tantivy::TantivyError::InvalidArgument(
+                "limit must be positive".into(),
+            ));
+        }
+        let mut result = self.verify(searcher)?;
+        result.hits.sort_by(compare_hits);
+        result.hits.truncate(limit);
+        Ok(result)
+    }
+
+    pub(crate) fn into_query(self) -> Box<dyn Query> {
+        Box::new(VerifiedQuery(self))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedQuery(Plan);
+
+impl Query for VerifiedQuery {
+    fn weight(&self, scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        use tantivy::TantivyError::InvalidArgument;
+        if scoring.is_scoring_enabled() {
+            return Err(InvalidArgument(
+                "$fuzzy membership is unscored; use the ranked fuzzy plan".into(),
+            ));
+        }
+        let searcher = scoring
+            .searcher()
+            .ok_or_else(|| InvalidArgument("$fuzzy membership requires a Searcher".into()))?;
+        let result = self.0.verify(searcher)?;
+        let mut sets = std::collections::HashMap::new();
+        for hit in result.hits {
+            let segment = searcher.segment_reader(hit.address.segment_ord);
+            let docs = sets
+                .entry(segment.segment_id())
+                .or_insert_with(|| common::BitSet::with_max_value(segment.max_doc()));
+            docs.insert(hit.address.doc_id);
+        }
+        Ok(Box::new(VerifiedWeight(sets)))
+    }
+}
+
+// Membership is tied to this weight's Searcher, not cached on the Query.
+struct VerifiedWeight(std::collections::HashMap<tantivy::index::SegmentId, common::BitSet>);
+
+impl Weight for VerifiedWeight {
+    fn scorer(
+        &self,
+        reader: &SegmentReader,
+        _boost: Score,
+    ) -> tantivy::Result<Box<dyn tantivy::query::Scorer>> {
+        use tantivy::query::{BitSetDocSet, ConstScorer};
+        let docs = self
+            .0
+            .get(&reader.segment_id())
+            .cloned()
+            .unwrap_or_else(|| common::BitSet::with_max_value(reader.max_doc()));
+        Ok(Box::new(ConstScorer::new(BitSetDocSet::from(docs), 0.0)))
+    }
+
+    fn explain(
+        &self,
+        _reader: &SegmentReader,
+        _doc: DocId,
+    ) -> tantivy::Result<tantivy::query::Explanation> {
+        Err(tantivy::TantivyError::InvalidArgument(
+            "$fuzzy membership is unscored".into(),
+        ))
+    }
+}
+
+/// Typed convenience API. The same verifier serves the parsed language.
+pub fn search(
+    index: &Index,
+    searcher: &Searcher,
+    fields: Fields,
+    input: &str,
+    filter: Option<Box<dyn Query>>,
+    limit: usize,
+    max_candidates: usize,
+) -> tantivy::Result<SearchResult> {
+    Prepared::new(
+        index.tokenizers(),
+        fields,
+        input,
+        max_candidates,
+        String::new(),
+    )?
+    .compile(filter)
+    .search(searcher, limit)
 }
 
 /// Collect every candidate or fail before fetching stored documents.
@@ -217,6 +383,15 @@ pub fn bounded_matches(
     query: &dyn Query,
     max_candidates: usize,
 ) -> tantivy::Result<Vec<DocAddress>> {
+    collect_candidates(searcher, query, max_candidates, "")
+}
+
+fn collect_candidates(
+    searcher: &Searcher,
+    query: &dyn Query,
+    max_candidates: usize,
+    path: &str,
+) -> tantivy::Result<Vec<DocAddress>> {
     let candidates = searcher.search(
         query,
         &BoundedDocCollector {
@@ -224,8 +399,13 @@ pub fn bounded_matches(
         },
     )?;
     if candidates.count > max_candidates {
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}: ")
+        };
         return Err(tantivy::TantivyError::InvalidArgument(format!(
-            "query has {} candidates; refine it or raise the explicit {max_candidates}-candidate bound",
+            "{prefix}query has {} candidates; refine it or raise the explicit {max_candidates}-candidate bound",
             candidates.count,
         )));
     }
@@ -258,8 +438,12 @@ fn per_field_query(field: Field, tokens: &[String]) -> Box<dyn Query> {
     Box::new(BooleanQuery::intersection(clauses))
 }
 
-fn analyze(index: &Index, tokenizer_name: &str, text: &str) -> tantivy::Result<Vec<String>> {
-    let mut analyzer = index.tokenizers().get(tokenizer_name).ok_or_else(|| {
+fn analyze(
+    tokenizers: &TokenizerManager,
+    tokenizer_name: &str,
+    text: &str,
+) -> tantivy::Result<Vec<String>> {
+    let mut analyzer = tokenizers.get(tokenizer_name).ok_or_else(|| {
         tantivy::TantivyError::InvalidArgument(format!(
             "tokenizer {tokenizer_name} is not registered"
         ))

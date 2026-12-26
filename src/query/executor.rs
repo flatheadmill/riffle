@@ -360,9 +360,9 @@ impl Clone for SpatialExecutor {
 
 impl Query for SpatialExecutor {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let searcher = enable_scoring
-            .searcher()
-            .expect("SpatialExecutor requires a Searcher");
+        let searcher = enable_scoring.searcher().ok_or_else(|| {
+            tantivy::TantivyError::InvalidArgument("SpatialExecutor requires a Searcher".into())
+        })?;
         let segments = searcher.segment_readers();
 
         let output = evaluate(&self.root, searcher, segments)?;

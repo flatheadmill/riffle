@@ -43,6 +43,14 @@ pub enum UserInputLeaf {
         field: Option<String>,
         pattern: String,
     },
+    Fuzzy {
+        field: Option<String>,
+        text: String,
+    },
+    /// A recovered extension cannot be executed, even if the caller discards diagnostics.
+    InvalidExtension {
+        message: String,
+    },
     Spatial {
         field: Option<String>,
         predicate: SpatialPredicateKind,
@@ -58,6 +66,8 @@ pub enum UserInputLeaf {
 impl UserInputLeaf {
     pub(crate) fn set_field(self, field: Option<String>) -> Self {
         match self {
+            Self::Fuzzy { text, .. } => Self::Fuzzy { field, text },
+            Self::InvalidExtension { .. } => self,
             UserInputLeaf::Literal(mut literal) => {
                 literal.field_name = field;
                 UserInputLeaf::Literal(literal)
@@ -94,6 +104,12 @@ impl UserInputLeaf {
 
     pub(crate) fn set_default_field(&mut self, default_field: String) {
         match self {
+            // A field group must not silently acquire or erase ownership of a fuzzy call.
+            Self::Fuzzy { .. } => {
+                *self = Self::InvalidExtension {
+                    message: format!("$fuzzy cannot appear inside field group {default_field}"),
+                }
+            }
             UserInputLeaf::Literal(literal) if literal.field_name.is_none() => {
                 literal.field_name = Some(default_field)
             }
@@ -114,6 +130,13 @@ impl UserInputLeaf {
 impl Debug for UserInputLeaf {
     fn fmt(&self, formatter: &mut Formatter) -> Result<(), fmt::Error> {
         match self {
+            Self::Fuzzy { field, text } => {
+                if let Some(field) = field {
+                    write!(formatter, "{field}:")?;
+                }
+                write!(formatter, "$fuzzy({text:?})")
+            }
+            Self::InvalidExtension { message } => write!(formatter, "<invalid: {message}>"),
             UserInputLeaf::Literal(literal) => literal.fmt(formatter),
             UserInputLeaf::Range {
                 field,
@@ -320,6 +343,30 @@ impl From<UserInputAst> for UserInputAstSerde {
 }
 
 impl UserInputAst {
+    /// Look only in this document scope. Spatial children start their own scopes.
+    pub fn has_local_fuzzy(&self) -> bool {
+        self.any_leaf(|leaf| matches!(leaf, UserInputLeaf::Fuzzy { .. }))
+    }
+
+    pub fn has_extension(&self) -> bool {
+        self.any_leaf(|leaf| {
+            matches!(
+                leaf,
+                UserInputLeaf::Fuzzy { .. }
+                    | UserInputLeaf::InvalidExtension { .. }
+                    | UserInputLeaf::Spatial { .. }
+            )
+        })
+    }
+
+    fn any_leaf(&self, test: fn(&UserInputLeaf) -> bool) -> bool {
+        match self {
+            Self::Clause(children) => children.iter().any(|(_, child)| child.any_leaf(test)),
+            Self::Leaf(leaf) => test(leaf),
+            Self::Boost(child, _) => child.any_leaf(test),
+        }
+    }
+
     #[must_use]
     pub fn unary(self, occur: Occur) -> UserInputAst {
         UserInputAst::Clause(vec![(Some(occur), self)])

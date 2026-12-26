@@ -28,8 +28,8 @@ target/release/named-places build --input "$out/corpus" --dir "$out/index" \
 
 Each search reopens the index. The first JSON line reports candidate and
 returned counts; subsequent lines contain the stored hits. Use `--count`
-for a parsed query without fetching documents. The following are ordinary
-Riffle queries, including inside `$query`. Single quotes protect the dollar
+to count verified matches without rendering hits. A fuzzy count still checks
+stored aliases. These queries use the same Riffle language inside `$query`. Single quotes protect the dollar
 signs and preserve backslashes.
 
 ```sh
@@ -37,14 +37,16 @@ places() { target/release/named-places search --dir "$out/index" "$@"; }
 
 places --query 'shape:polygon AND tags.leisure:park AND name:"Riverside Park" AND geometry:$within(200ft, $query(shape:line AND tags.waterway:river AND name:"James River"))'
 
-places --query 'shape:polygon AND tags.leisure:park AND geometry:$within(200ft, $query(shape:line AND tags.waterway:river AND name:"James River"))' \
-    --fuzzy 'Riversdie Park' --max-candidates 1
+places --query 'shape:polygon AND tags.leisure:park AND
+    label:$fuzzy("Riversdie Park") AND
+    geometry:$within(200ft, $query(
+        shape:line AND tags.waterway:river AND label:$fuzzy("Jmaes River")
+    ))' --max-candidates 45 --limit 1
 
 places --query 'shape:point AND tags.place:town AND geometry:$within(1km, $query(shape:line AND tags.highway:motorway AND route_ref:"I 90"))'
 
 places --query 'tags.gnis\:feature_id:"1257409"'
-places --query 'tags.place:town AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)' \
-    --fuzzy 'Pine Rigde'
+places --query 'tags.place:town AND label:$fuzzy("Pine Rigde") AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)'
 
 target/release/merge --dir "$out/index" --target 1 --segments 4 --threads 1
 # Repeat the searches above, comparing complete hits, not internal addresses.
@@ -119,13 +121,60 @@ registry. Keys and language hints are returned from the original tags.
 `name:etymology:wikidata` is not a label. Free text uses `name_text`;
 `name_folded` adds ASCII folding.
 
-`--fuzzy` is the typed outer-label operation, not yet a `$fuzzy` grammar
-clause. It intersects the parsed query with lowercase or ASCII-folded
-token matches. Tokens of length 1–2, 3–5 and 6+ allow 0, 1 and 2 edits
-respectively, including adjacent swaps. The candidate bound (default
-10,000) precedes fetching, ranking and `--limit`. It includes possible
-cross-alias matches; one label must independently witness all tokens to
-be returned. Stable source ID breaks ties, never segment address.
+## Fuzzy membership and ranking
+
+Use `label:$fuzzy("Riversdie Park")`, not `name:$fuzzy(...)`: a registered
+family includes aliases; `name` is primary text only. For example
+`label:"Wazíbló"` finds Pine Ridge; `name:"Wazíbló"` does not. A single
+quoted argument is required. No query-supplied edits, prefix mode or caps.
+The simple tokenizer accepts 1–32 query tokens, each at most 255 UTF-8 bytes
+before lowercasing. Tokens of 1–2, 3–5 and 6+ characters permit 0, 1 and 2
+edits respectively, including adjacent transpositions (Damerau OSA).
+
+Each document scope (root or `$query`, not parentheses) permits one
+standalone or required positive call. Use explicit `AND`. Optional siblings
+on its path, negating or boosting the call or an enclosing group, duplicates
+and field-group ownership are unsupported. Exact disjunctions as required
+siblings, exact exclusions and positive or negative joins remain legal.
+Validation precedes simplification. A malformed extension is fatal even
+under exclusion; lenient diagnostics do not make a partial query executable.
+
+`--max-candidates` (default 10,000) applies independently to each scope's
+**live posting candidates**, across all segments after the same-scope
+filter, joins and exclusions. It limits stored-label verification, not
+term expansion, join probes or total memory. Equality passes; overflow in
+any scope fails the whole search, never just that Boolean branch.
+One stored alias under one analyzer (canonical or ASCII-folded) must
+witness all query tokens. A candidate need not pass verification.
+
+* The doubly misspelled query above needs 45 inner candidates even though
+  only two river ways witness the park. Bound 44 fails. With an exact
+  river name, bound 1 suffices for the joined outer park.
+* `shape:line AND label:$fuzzy("Interstate Highway")` has 33 candidates but
+  no verified hits. Words split between Purple Heart Memorial Highway and
+  Interstate 90 do not count. A 1km park join to those lines gives zero,
+  its negative gives 660, and both fail at bound 32.
+
+Inner scopes supply unordered verified membership, never top-k. Only the
+root may order fuzzy hits by edits, canonical before folded, extra tokens,
+label length, lowercase label, then stable source ID. `--limit` truncates
+that final ordering, not the population. `--max-results` separately bounds
+ordinary root retrieval (default 10,000); `--count` bypasses retrieval only.
+The older `--fuzzy` option still works for typed outer ranking but cannot be
+combined with a parsed root fuzzy call.
+
+For Rust callers, register the tokenizers on the index and call
+`QueryParser::register_fuzzy(fields, max_candidates)` with explicit posting,
+stored label and identity fields. Tantivy's ordinary `set_field_fuzzy`
+setting does not register a label family. Use `parse_plan` (or
+`build_plan_from_user_input_ast`) for `QueryPlan::Fuzzy(plan)` and
+`plan.search(&searcher, limit)` for ranked hits. `parse_query` and
+`QueryPlan::into_query` expose only membership: use an unscored collector
+such as Count or DocSetCollector. A scored or searcher-less fuzzy weight
+is an error. Ordinary roots with fuzzy inner joins retain ordinary scores.
+Use `set_scope_filter` for an exact application predicate in **every**
+scope; wrapping the compiled query afterward cannot constrain inner
+populations or their candidate counts.
 
 ## Replay and provenance
 
@@ -142,7 +191,7 @@ python3 -B tests/geofabrik.py
 cargo test --locked --test named_places
 # Optional; makes a disposable copy beside the index.
 RIFFLE_SD_INDEX="$out/index" cargo test --locked --release --test named_places \
-    statewide_witness_deletion -- --ignored
+    statewide -- --ignored
 ```
 
 [The replay](../tests/fixtures/riverside.jsonl) is five records from this
