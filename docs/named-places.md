@@ -25,17 +25,20 @@ is a moving snapshot. It reproduces the procedure, **not** the answer key.
 Geofabrik no longer serves the dated `south-dakota-251010.osm.pbf` URL.
 To reproduce the [historical results](#replay-and-provenance), use a retained
 copy with the recorded SHA-256. The digest, not the filename, selects those
-checks. For another extract the driver checks the ledger, populated point,
-line and polygon classes, and consistent counts and hits. South Dakota
-searches may legitimately return nothing.
+checks. The historical Michigan extract also has a
+[fixed profile](#resume-a-merge). For other extracts the driver checks the
+ledger, populated point, line and polygon classes, an indexed source-line
+probe and consistent counts and hits. South Dakota searches may legitimately
+return nothing.
 
 The driver builds locked release binaries, converts the PBF, ingests bounded
 segments and merges them to one. It compares the complete search replies
 from fresh readers before and after merging, then prints three commands for
 the finished index. Only `$out/complete.json` marks success. It records the
-dataset, document and segment counts, choice of checks and stage timings.
-The commands and outputs are in `$out/*.log`, including `before.log` and
-`after.log`.
+dataset, document and segment counts, profile, seal and endpoint digests,
+and stage timings. Merge time includes both sets of searches. The driver
+renders `before.log` and `after.log` from the actual commands and replies
+in the index receipts; it does not run a second suite.
 
 ### Space and retention
 
@@ -56,9 +59,21 @@ need to rebuild. A new download cannot replace a discarded snapshot.
 ### If a stage fails
 
 Inspect the last log printed by the driver and, for export errors,
-`corpus/osmium.log`. Existing destinations are never reused. The driver prints
-a command for a fresh directory; if conversion finished it can verify and
-copy the existing corpus rather than convert again:
+`corpus/osmium.log`. The default command never reuses a destination.
+If ingest finished but the run was interrupted during or after compaction,
+keep both original binaries in `target/release` and run:
+
+```sh
+python3 scripts/quickstart.py "$pbf" "$out" --resume-merge
+```
+
+This checks the original PBF, corpus and ingest evidence and [retries
+compaction](#resume-a-merge) in place, without rebuilding. It refuses a
+completed run. Prior logs are preserved; the summary reports timings only
+for the retry, not an estimate of the interrupted work.
+
+To start over after conversion, the driver can verify and copy the
+existing corpus rather than convert again:
 
 ```sh
 python3 scripts/quickstart.py "$pbf" "${out}-retry" --from-corpus "$out/corpus"
@@ -111,7 +126,7 @@ those rows again**. This costs a sequential replay. It never trusts a
 
 A tagged partial index cannot be searched or merged. After the final commit,
 the same command can regenerate a missing receipt or logical batch ledger
-**before compaction**. A conflicting receipt is an error. Segment inventories
+**before sealing**. A conflicting receipt is an error. Segment inventories
 describe the original completed ingest; one batch can flush several segments.
 This supports ordinary process interruption with one writer, not power-loss
 recovery or repair of an index modified by other tools. Do not run resume
@@ -158,6 +173,53 @@ On the historical South Dakota snapshot:
   matches 676. Ways are not aggregated into logical routes.
 * The final two searches retrieve that same James River park by GNIS ID
   and Pine Ridge (`osm:n30049581`) by misspelling within a rectangle.
+
+### Resume a merge
+
+For a tagged build, keep `merge` and its sibling `named-places` executable
+together. Rerun the same merge command after interruption:
+
+```sh
+target/release/merge --dir "$out/index" --target 1 --segments 4 --threads 1
+```
+
+Under the writer lock, `merge` checks ingest evidence and the original
+segment inventory. It runs the profile with fresh readers, writes
+`pre-merge.json` and atomically commits a `sealed_for_merge` payload without
+adding documents. The seal binds the exact EOF payload, ingest receipt,
+initial segment set, profile, replies, both executable digests, target,
+group size and thread count. Never replace the binaries or edit the evidence
+to get past a mismatch. An untagged index still uses plain generic merging.
+
+Each group publishes independently, preserving the seal. Restart plans from
+the surviving segments, **not** a round number. Optional `--rounds N` limits
+this invocation only; zero seals without merging. A successful limited run
+need not have reached the target. Each completed round records its observed
+input and output segment-set digests, counts, parameters and elapsed time
+in `merge-round-<input digest>.json`. An interruption may leave a gap.
+At the target, `merge` verifies the live population and absence of deletes,
+reopens for every command, and publishes `merge-complete.json` only if exit
+statuses, stdout and stderr match the sealed replies. A retry can recover a
+missing endpoint, never invent a missing sealed baseline or overwrite
+conflicting evidence.
+
+The exact argument vectors are in `pre-merge.json` (run from the index
+directory, using `--dir .`). The historical South Dakota profile has 27
+commands. Michigan PBF SHA-256
+`d31dce2defeab1ea3f9b1d4b499faf3e2474b814810e47797bce6deef938a1f0`
+selects four population counts, three exact source-ID lists and one expected
+refusal. With the `places` function above:
+
+```sh
+places --query 'shape:point AND tags.place:city AND label:$fuzzy("Detriot")' --max-candidates 103 --limit 11
+places --query 'shape:point AND tags.place:town AND geometry:$within(1km, $query(shape:line AND tags.highway:motorway AND route_ref:"I 75"))' --max-candidates 103 --limit 11
+grand='shape:polygon AND tags.leisure:park AND label:$fuzzy("Riversdie Park") AND geometry:$within(200ft, $query(shape:line AND tags.waterway:river AND label:$fuzzy("Grrand River")))'
+places --query "$grand" --max-candidates 103 --limit 11
+places --query "$grand" --max-candidates 102  # expected refusal: 103 inner candidates
+```
+
+The first returns Detroit (`osm:n18994998`), the second ten towns and the
+third three parks (`osm:w32728596`, `osm:w493609623`, `osm:w53332627`).
 
 ## What the converter does
 
@@ -290,6 +352,9 @@ cargo test --locked --test named_places
 # Optional; historical digest only. Makes a disposable copy beside the index.
 RIFFLE_SD_INDEX="$out/index" cargo test --locked --release --test named_places \
     statewide -- --ignored
+# Optional; reads an already sealed and compacted historical Michigan index.
+RIFFLE_MI_INDEX="$mi/index" cargo test --locked --release --test named_places \
+    michigan_profile -- --ignored
 ```
 
 [The replay](../tests/fixtures/riverside.jsonl) is five records from this

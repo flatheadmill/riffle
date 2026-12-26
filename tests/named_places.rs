@@ -38,6 +38,21 @@ fn failure(out: Output, message: &str) {
     assert!(error.contains(message), "{error}");
 }
 
+fn read(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn checkpoint(meta: &Value) -> Value {
+    serde_json::from_str(
+        meta["payload"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("riffle.named-places/1:")
+            .unwrap(),
+    )
+    .unwrap()
+}
+
 fn search(dir: &Path, query: &str, args: &[&str]) -> Vec<Value> {
     let mut options = vec!["--query", query];
     options.extend_from_slice(args);
@@ -307,3 +322,6 @@ mod fuzzy_language;
 
 #[path = "named_places/resume.rs"]
 mod resume;
+
+#[path = "named_places/seal.rs"]
+mod seal;

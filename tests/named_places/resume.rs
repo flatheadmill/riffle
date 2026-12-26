@@ -11,21 +11,6 @@ fn merge(dir: &Path) -> Output {
         .unwrap()
 }
 
-fn read(path: &Path) -> Value {
-    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-}
-
-fn checkpoint(meta: &Value) -> Value {
-    serde_json::from_str(
-        meta["payload"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("riffle.named-places/1:")
-            .unwrap(),
-    )
-    .unwrap()
-}
-
 // A bad last record prevents the third commit without invalidating the first four rows.
 fn partial(root: &Path, dir: &Path) {
     stage(root, REPLAY);

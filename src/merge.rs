@@ -1,8 +1,15 @@
 // Merge segments in an index directory. Segments are merged in groups, repeating
 // until the target segment count is reached.
 
+#[path = "merge/profile.rs"]
+pub(crate) mod profile;
 #[path = "named_places/protocol.rs"]
 mod protocol;
+#[path = "merge/seal.rs"]
+mod seal;
+
+use std::path::Path;
+use std::time::Instant;
 
 use clap::Parser;
 use riffle::open_index;
@@ -10,9 +17,18 @@ use tantivy::index::SegmentId;
 use tantivy::indexer::NoMergePolicy;
 use tantivy::IndexWriter;
 
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[cfg(test)]
+fn interrupt(at: &str) {
+    if std::env::var("RIFFLE_TEST_MERGE_STOP").as_deref() == Ok(at) {
+        std::process::exit(86);
+    }
+}
+
 #[derive(Parser)]
 #[command(about = "Merge segments in a tantivy index directory")]
-struct Args {
+pub(crate) struct Args {
     /// Path to an existing index directory.
     #[arg(long)]
     dir: String,
@@ -25,7 +41,7 @@ struct Args {
     #[arg(long, default_value_t = 2)]
     segments: usize,
 
-    /// Stop after this many rounds of merging.
+    /// Limit rounds in this invocation. Zero prepares a tagged build without merging.
     #[arg(long)]
     rounds: Option<usize>,
 
@@ -34,39 +50,71 @@ struct Args {
     threads: usize,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
+fn main() -> Result<()> {
+    let search = std::env::current_exe()?
+        .with_file_name(format!("named-places{}", std::env::consts::EXE_SUFFIX));
+    run(Args::parse(), &search)
+}
 
+pub(crate) fn run(args: Args, search: &Path) -> Result<()> {
+    if args.target == 0
+        || args.segments < 2
+        || args.threads == 0
+        || args.threads > usize::MAX / 15_000_000
+    {
+        return Err(
+            "require a positive target, at least two segments per merge and positive threads"
+                .into(),
+        );
+    }
     let index = open_index(&args.dir)?;
-    let mut rounds_remaining = args.rounds;
-
+    let meta = index.load_metas()?;
+    // Only the generic no-op can return without checking a generation under lock.
+    if meta.segments.len() <= args.target && !meta.payload.as_deref().is_some_and(protocol::tagged)
+    {
+        eprintln!("{} segments", meta.segments.len());
+        return Ok(());
+    }
+    drop(meta);
+    let mut writer: IndexWriter =
+        index.writer_with_num_threads(args.threads, args.threads * 15_000_000)?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    let meta = index.load_metas()?;
+    let seal = protocol::require_complete(args.dir.as_ref(), meta.payload.as_deref())?
+        .map(|state| {
+            if !index.validate_checksum()?.is_empty() {
+                return Err("damaged committed index files".into());
+            }
+            seal::Seal::open(&args, &meta, state, &mut writer, search)
+        })
+        .transpose()?;
+    drop(meta);
+    let mut rounds = 0;
     loop {
-        // An untagged no-op still needs no writer. Re-read the generation under
-        // the writer lock before planning any actual merges.
         let meta = index.load_metas()?;
-        if meta.segments.len() <= args.target {
-            protocol::require_complete(args.dir.as_ref(), meta.payload.as_deref())?;
-            eprintln!("{} segments", meta.segments.len());
-            break;
-        }
-        drop(meta);
-        let mut writer: IndexWriter =
-            index.writer_with_num_threads(args.threads, args.threads * 15_000_000)?;
-        writer.set_merge_policy(Box::new(NoMergePolicy));
-        let meta = index.load_metas()?;
-        protocol::require_complete(args.dir.as_ref(), meta.payload.as_deref())?;
+        let layout = seal.as_ref().map(|s| s.layout(&meta)).transpose()?;
         let segment_ids: Vec<SegmentId> = meta.segments.iter().map(|s| s.id()).collect();
         drop(meta);
         let n = segment_ids.len();
         eprintln!("{} segments", n);
         if n <= args.target {
+            if let Some(seal) = &seal {
+                seal.finish(&index, args.target)?;
+            }
             break;
         }
+        if args.rounds == Some(rounds) {
+            break;
+        }
+        if rounds == 0 && seal.is_some() {
+            writer.garbage_collect_files().wait()?;
+        }
+        let start = Instant::now();
         let mut i = 0;
         let mut merges = Vec::new();
         while i < n {
             let remaining = n - i;
-            let group_size = if remaining <= args.segments + 1 && remaining > args.segments {
+            let group_size = if remaining - 1 == args.segments {
                 remaining
             } else {
                 std::cmp::min(args.segments, remaining)
@@ -76,7 +124,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let group: Vec<SegmentId> = segment_ids[i..i + group_size].to_vec();
             eprintln!("merging {} segments: {:?}", group.len(), group);
-            merges.push(writer.merge(&group));
+            let merge = writer.merge(&group);
+            if seal.is_some() {
+                // Publish one group at a time. No plain commit: it would erase the seal.
+                let merged = merge.wait()?.ok_or("tagged merge lost all documents")?;
+                eprintln!("  -> {}", merged.id().uuid_string());
+                #[cfg(test)]
+                interrupt("after-group");
+            } else {
+                merges.push(merge);
+            }
             i += group_size;
         }
 
@@ -87,22 +144,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        writer.wait_merging_threads()?;
-
-        if let Some(ref mut remaining) = rounds_remaining {
-            *remaining -= 1;
-            if *remaining == 0 {
-                let reader = index.reader()?;
-                let searcher = reader.searcher();
-                eprintln!(
-                    "{} segments after {} rounds",
-                    searcher.segment_readers().len(),
-                    args.rounds.unwrap()
-                );
-                break;
-            }
+        if let (Some(seal), Some(input)) = (&seal, layout) {
+            seal.record_round(start, &input, n, &index.load_metas()?)?;
         }
+        rounds += 1;
     }
-
+    writer.wait_merging_threads()?;
     Ok(())
 }

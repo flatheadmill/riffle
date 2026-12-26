@@ -116,21 +116,54 @@ class Quickstart(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "South Dakota population"):
             qs.verify_corpus(corpus, qs.SD)
 
+    def endpoint(self, manifest, mismatch=False):
+        index = self.out / "index"
+        binding = dict(dataset=manifest["dataset"], ingest_sha256=qs.digest(index / "corpus-ingest.json"))
+        probe = dict(args=qs.search(".", qs.JOIN)[1:])
+        answers = [dict(status=0, stdout="reply\n", stderr="")]
+        before = dict(binding=binding, answers=answers, profile=dict(name="snapshot", probes=[probe]))
+        (index / "pre-merge.json").write_text(json.dumps(before))
+        sha = qs.digest(index / "pre-merge.json")
+        seal = dict(phase="sealed_for_merge", binding=binding, before_sha256=sha)
+        payload = qs.PREFIX + json.dumps(seal)
+        meta = dict(payload=payload, segments=[dict(max_doc=3)])
+        (index / "meta.json").write_text(json.dumps(meta))
+        endpoint = dict(answers=[] if mismatch else answers, binding=binding, before_sha256=sha,
+                        seal_sha256=qs.hashlib.sha256(payload.encode()).hexdigest(), final_segments=1)
+        (index / "merge-complete.json").write_text(json.dumps(endpoint))
+
     def test_reopen_disagreement_does_not_mark_completion(self):
         _, manifest = self.corpus()
-        totals = dict(segments=2, committed=3)
+        index = self.out / "index"
+        index.mkdir(parents=True)
+        (index / "corpus-ingest.json").touch()
+        self.endpoint(manifest, mismatch=True)
         with (
-            patch.object(qs, "preflight", return_value=(self.pbf, self.out, qs.digest(self.pbf))),
             patch.object(qs.subprocess, "run"),
             patch.object(qs, "verify_corpus", return_value=manifest),
-            patch.object(qs, "verify_ingest", return_value=totals),
-            patch.object(qs, "verify_segments"),
-            patch.object(qs, "smoke", side_effect=[["old"], ["new"]]),
+            patch.object(qs, "verify_ingest", return_value=dict(segments=2, committed=3)),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
             self.assertRaisesRegex(ValueError, "changed during compaction"),
         ):
-            qs.quickstart(self.pbf, self.out)
+            qs.quickstart(self.pbf, self.out, resume=True)
+        self.assertFalse((self.out / "complete.json").exists())
+
+    def test_resuming_never_adopts_an_untagged_index(self):
+        corpus, _ = self.corpus()
+        index = self.out / "index"
+        index.mkdir(parents=True)
+        corpus.rename(self.out / "corpus")
+        (index / "corpus-ingest.json").touch()
+        (index / "meta.json").write_text('{"segments":[]}')
+        with (
+            patch.object(qs, "verify_ingest", return_value=dict(segments=2, committed=3)),
+            patch.object(qs.subprocess, "run") as runner,
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaisesRegex(ValueError, "tagged ingest"),
+        ):
+            qs.quickstart(self.pbf, self.out, resume=True)
+        runner.assert_not_called()
         self.assertFalse((self.out / "complete.json").exists())
 
     def test_other_snapshot_build_and_reopen(self):
@@ -149,17 +182,10 @@ class Quickstart(unittest.TestCase):
                                batches_sha256=qs.digest(batches),
                                totals=dict(committed=3, dataset=manifest["dataset"], segments=2))
                 (index / "corpus-ingest.json").write_text(json.dumps(receipt))
-                (index / "meta.json").write_text('{"segments":[{"max_doc":1},{"max_doc":2}]}')
+                meta = dict(segments=[dict(max_doc=1), dict(max_doc=2)], payload=qs.PREFIX + '{}')
+                (index / "meta.json").write_text(json.dumps(meta))
             elif args[0] == qs.MERGE:
-                (index / "meta.json").write_text('{"segments":[{"max_doc":3}]}')
-            elif args[0] == qs.PLACES:
-                query = args[args.index("--query") + 1]
-                if "--count" in args:
-                    counts = {"*": "3", "shape:point": "1", "shape:line": "1", "shape:polygon": "1"}
-                    reply = counts.get(query, "0")
-                else:
-                    reply = '{"candidates":0,"returned":0}'
-                return subprocess.CompletedProcess(args, 0, reply, "")
+                self.endpoint(manifest)
 
         with patch.object(qs, "preflight", return_value=(self.pbf, self.out, qs.digest(self.pbf))), \
                 patch.object(qs.subprocess, "run", side_effect=run), \
@@ -167,10 +193,11 @@ class Quickstart(unittest.TestCase):
             qs.quickstart(self.pbf, self.out, corpus)
         self.assertEqual(calls[1], [qs.PLACES, "build", "--input", self.out / "corpus", "--dir",
                                    index, "--batch-size", "50000", "--batch-bytes", "33554432"])
-        merge = calls.index([qs.MERGE, "--dir", index, "--target", "1",
-                            "--segments", "4", "--threads", "1"])
-        self.assertIn(qs.search(index, qs.JOIN), calls[2:merge])
-        self.assertEqual(calls[2:merge], calls[merge + 1:])
+        merge = [qs.MERGE, "--dir", index, "--target", "1", "--segments", "4", "--threads", "1"]
+        self.assertEqual(calls[2:], [merge])
+        for name in ("before.log", "after.log"):
+            self.assertEqual((self.out / name).read_text(),
+                             "$ " + qs.shell(qs.search(index, qs.JOIN)) + "\nreply\n")
         complete = json.loads((self.out / "complete.json").read_bytes())
         self.assertFalse(complete["historical_south_dakota"])
         self.assertEqual(complete["final_segments"], 1)
@@ -178,8 +205,16 @@ class Quickstart(unittest.TestCase):
         self.assertEqual(shlex.split(again), list(map(str, qs.search(index, qs.JOIN))))
         (self.out / "complete.json").unlink()
         retry = shlex.split(qs.continuation(self.pbf, self.out).splitlines()[1])
-        self.assertEqual(retry[2:], [str(self.pbf), str(self.root / "run one-retry"),
-                                    "--from-corpus", str(self.out / "corpus")])
+        self.assertEqual(retry[2:], [str(self.pbf), str(self.out), "--resume-merge"])
+        with patch.object(qs.subprocess, "run") as runner, contextlib.redirect_stdout(io.StringIO()):
+            qs.quickstart(self.pbf, self.out, resume=True)
+            self.assertEqual([call.args[0] for call in runner.call_args_list], [merge])
+        self.assertTrue((self.out / "merge-retry-1.log").exists())
+        result = json.loads((self.out / "complete.json").read_bytes())
+        self.assertTrue(result["resumed_merge"])
+        self.assertEqual(list(result["seconds"]), ["merge"])
+        with self.assertRaisesRegex(ValueError, "incomplete run"):
+            qs.quickstart(self.pbf, self.out, resume=True)
 
 
 if __name__ == "__main__":
