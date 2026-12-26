@@ -19,6 +19,7 @@ pub const PARKS: &[&str] = &[FAR, NEAR];
 pub const RIVERS: &[&str] = &[CROSSING, CLOSEST];
 pub const PARK: &str = "tags:$exists(key:leisure AND value:park)";
 const RIVER: &str = r#"label:"James River""#;
+pub const CROSS_QUERY: &str = r#"label:"James River" AND geometry:$intersects(-98.19865 44.36055, -98.19840 44.36055, -98.19840 44.36065, -98.19865 44.36065)"#;
 pub const JOIN: &str = r#"tags:$exists(key:leisure AND value:park) AND label:$fuzzy("Riversdie Park") AND geometry:$within(200ft, $query(label:$fuzzy("Jmaes River")))"#;
 
 #[derive(Deserialize)]
@@ -165,10 +166,7 @@ pub fn answers(searcher: &Searcher, updated: bool) -> Result<()> {
     )?;
     check(JOIN, &[NEAR])?;
     // First edge of w219666055 crosses the strip, both vertices outside.
-    check(
-        r#"label:"James River" AND geometry:$intersects(-98.19865 44.36055, -98.19840 44.36055, -98.19840 44.36065, -98.19865 44.36065)"#,
-        &[CROSSING],
-    )?;
+    check(CROSS_QUERY, &[CROSSING])?;
     // Independent fixture distances, projecting the raw lon/lat at 44.36°:
     // NEAR to CROSSING ~120.5 ft; NEAR to CLOSEST ~84.8 ft; FAR > 300,000 ft.
     for ft in [80, 90, 200] {

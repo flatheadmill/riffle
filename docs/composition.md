@@ -68,7 +68,9 @@ generic parser for other application plugins.
 `Searcher` holds built-in mappings but does not protect lazy plugin opens by
 filename. Merge runs collection before `merge().wait()` returns. A fresh
 `$exists` on an old searcher can then fail with `FileDoesNotExist` for
-`.rpar`. Postponing explicit GC alone is not sufficient.
+`.rpar`, and a spatial query for `.cells`. Another reader holding a mapping
+can mask this through the directory's weak mmap cache. Postponing explicit
+GC alone is not sufficient.
 
 ## Cross-candidate replay
 

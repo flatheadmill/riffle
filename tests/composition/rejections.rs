@@ -31,12 +31,16 @@ fn bare_searcher_loses_lazy_files_at_merge() -> Result<()> {
     // Deliberately no explicit collection: merge does it before returning.
     writer.wait_merging_threads()?;
     assert_eq!(hits(&old, "*", 2)?.len(), 4);
-    match hits(&old, PARK, 2).unwrap_err() {
-        TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(path)) => {
-            assert_eq!(path.extension().unwrap(), "rpar");
-            assert!(!path.exists());
+    // No other group or spatial reader is alive to keep the directory's
+    // weak mmap cache warm. Each fresh query must reopen a retired path.
+    for (query, extension) in [(PARK, "rpar"), (CROSS_QUERY, "cells")] {
+        match hits(&old, query, 2).unwrap_err() {
+            TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(path)) => {
+                assert_eq!(path.extension().unwrap(), extension);
+                assert!(!path.exists());
+            }
+            other => panic!("unexpected old snapshot error: {other:?}"),
         }
-        other => panic!("unexpected old snapshot error: {other:?}"),
     }
     answers(&index.reader()?.searcher(), false)
 }
