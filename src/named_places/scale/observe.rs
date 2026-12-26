@@ -12,7 +12,7 @@ use tantivy::collector::{Count, DocSetCollector};
 use tantivy::directory::Directory;
 use tantivy::query::Query;
 use tantivy::schema::Value as _;
-use tantivy::{Index, Searcher, TantivyDocument};
+use tantivy::{Index, ReloadPolicy, Searcher, TantivyDocument};
 
 use super::{
     ns, open, plugins, population, profile, source, support, writer, Fields, Ids, Receipt, Result,
@@ -215,6 +215,7 @@ fn sample(
     for _ in 0..repeats {
         let before = usage()?;
         let opens = GroupReader::open_count();
+        let validations = GroupReader::validation_count();
         let start = Instant::now();
         let count = searcher.search(query, &Count)?;
         let elapsed = ns(start);
@@ -223,10 +224,10 @@ fn sample(
         if count != expected {
             return Err("warm query changed count".into());
         }
-        samples.push(
-            json!({"search_ns":elapsed,"opens":opens,"user_us":after.user_us-before.user_us,
-                "sys_us":after.sys_us-before.sys_us}),
-        );
+        samples.push(json!({"search_ns":elapsed,"opens":opens,
+                "validations":GroupReader::validation_count() - validations,
+                "user_us":after.user_us-before.user_us,
+                "sys_us":after.sys_us-before.sys_us}));
     }
 
     Ok(samples)
@@ -358,12 +359,17 @@ fn publish(root: &Path, file: &str, previous: &str, mut record: Value) -> Result
 }
 
 pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()> {
-    let dir = root.join("index");
     let (name, previous) = if after {
         ("after.json", "merge.json")
     } else {
         ("before.json", "receipt.json")
     };
+    publish(root, name, previous, probe(root, receipt, after)?)
+}
+
+fn probe(root: &Path, receipt: &Receipt, after: bool) -> Result<Value> {
+    let dir = root.join("index");
+    let legacy = GroupReader::legacy_open_count();
     // Prime all files, then time full closed-directory validation and a
     // separate checksum pass on the proven active/managed intersection.
     validate(&dir, plugins(false))?;
@@ -372,8 +378,17 @@ pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()>
     let validation_ns = ns(start);
     let start = Instant::now();
     let index = open(&dir, receipt, true, after)?;
-    let searcher = index.reader()?.searcher();
+    let validations = GroupReader::validation_count();
+    let construction = Instant::now();
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    let searcher = reader.searcher();
+    let reader_ns = ns(construction);
     let open_ns = ns(start);
+    let reader_validations = GroupReader::validation_count() - validations;
+    let validations = GroupReader::validation_count();
     let files = inventory(&dir, &index)?;
     if after && files != check_previous(root, "merge.json", "before.json")?["after"] {
         return Err("compacted inventory mismatch".into());
@@ -389,7 +404,16 @@ pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()>
         .map(|_| groups(&searcher, receipt))
         .collect::<Result<Vec<_>>>()?;
     let warm = queries(&searcher, profile()?.1, &receipt.source, REPEATS)?;
+    let search_validations = GroupReader::validation_count() - validations;
+    // Reload even an unchanged index: it constructs a new set of segment readers.
+    let validations = GroupReader::validation_count();
+    let start = Instant::now();
+    reader.reload()?;
+    let reload_ns = ns(start);
+    let reload_validations = GroupReader::validation_count() - validations;
+    groups(&reader.searcher(), receipt)?;
     drop(searcher);
+    drop(reader);
     drop(index);
     // Both layouts time the same declaration. Cross-check the full sets
     // under reversed registration outside the timed passes.
@@ -400,14 +424,34 @@ pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()>
         &receipt.source,
         0,
     )?;
-    publish(
-        root,
-        name,
-        previous,
+    Ok(
         json!({"raddle_first":true,"checked_keys":checked_keys,"inventory":files,
         "index_open_ns":open_ns,"validation_ns":validation_ns,"checksum_ns":checksum_ns,
+        "reader_ns":reader_ns,"reload_ns":reload_ns,
+        "reader_validations":reader_validations,"reload_validations":reload_validations,
+        "search_validations":search_validations,"legacy_opens":GroupReader::legacy_open_count()-legacy,
         "warm_groups":samples,"warm_queries":warm,"reverse_verified":true,"max_candidates":CAP}),
     )
+}
+
+// Compare in a dedicated process. Do not use publish(): the original measurements
+// and their chain of predecessor digests belong to the baseline executable.
+pub(super) fn compare(root: &Path, receipt: &Receipt) -> Result<()> {
+    let mut record = probe(root, receipt, true)?;
+    let digest = verify_saved(root, receipt, &record["inventory"], &record["warm_queries"])?;
+    if record["reader_validations"] != 1
+        || record["reload_validations"] != 1
+        || record["search_validations"] != 0
+        || record["legacy_opens"] != 0
+    {
+        return Err("expected one validation per compacted reader and none during search".into());
+    }
+    record["after_sha256"] = json!(digest);
+    record["executable"] = support::executable_record()?;
+    record["process"] = process()?;
+    record["verified"] = json!(true);
+    println!("{record}");
+    Ok(())
 }
 
 pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
@@ -464,6 +508,16 @@ pub(super) fn replay(root: &Path, receipt: &Receipt) -> Result<()> {
     validate(&dir, plugins(true))?;
     let index = open(&dir, receipt, true, true)?;
     let actual = inventory(&dir, &index)?;
+    let searcher = index.reader()?.searcher();
+    check_keys(&searcher, &receipt.source)?;
+    groups(&searcher, receipt)?;
+    let current = queries(&searcher, profile()?.1, &receipt.source, 0)?;
+    let digest = verify_saved(root, receipt, &actual, &current)?;
+    println!("{}", json!({"verified":true,"after_sha256":digest}));
+    Ok(())
+}
+
+fn verify_saved(root: &Path, receipt: &Receipt, actual: &Value, current: &Value) -> Result<String> {
     let before = check_previous(root, "before.json", "receipt.json")?;
     let merge = check_previous(root, "merge.json", "before.json")?;
     let after = check_previous(root, "after.json", "merge.json")?;
@@ -475,16 +529,12 @@ pub(super) fn replay(root: &Path, receipt: &Receipt) -> Result<()> {
     if before["inventory"]["segments"] != json!(initial)
         || merge["retired"] != before["inventory"]["component_files"]
         || merge["gc_failures"] != 0
-        || actual != after["inventory"]
-        || actual != merge["after"]
+        || actual != &after["inventory"]
+        || actual != &merge["after"]
         || before["inventory"]["meta_sha256"] != receipt.meta_sha256
     {
         return Err("receipt replay inventory mismatch".into());
     }
-    let searcher = index.reader()?.searcher();
-    check_keys(&searcher, &receipt.source)?;
-    groups(&searcher, receipt)?;
-    let current = queries(&searcher, profile()?.1, &receipt.source, 0)?;
     let current = current.as_object().ok_or("missing replay queries")?;
     for phase in [&before, &after] {
         let queries = phase["warm_queries"]
@@ -513,9 +563,5 @@ pub(super) fn replay(root: &Path, receipt: &Receipt) -> Result<()> {
             }
         }
     }
-    println!(
-        "{}",
-        json!({"verified":true,"after_sha256":support::file_sha256(&root.join("after.json"))?})
-    );
-    Ok(())
+    support::file_sha256(&root.join("after.json"))
 }

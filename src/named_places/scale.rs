@@ -49,6 +49,8 @@ enum Phase {
     Merge,
     After,
     Replay,
+    /// Replay and time the compacted profile, writing comparison JSON only to stdout.
+    Compare,
 }
 
 fn plugins(first: bool) -> impl Fn(&Schema) -> tantivy::Result<Vec<Arc<dyn SegmentPlugin>>> {
@@ -311,18 +313,24 @@ pub(super) fn run(args: Args) -> Result<()> {
     if support::file_sha256(&args.input.join("manifest.json"))? != receipt.source.manifest_sha256 {
         return Err("wrong manifest".into());
     }
-    if !matches!(args.phase, Phase::Replay) && receipt.builder != support::executable_record()? {
+    if !matches!(args.phase, Phase::Replay | Phase::Compare)
+        && receipt.builder != support::executable_record()?
+    {
         return Err("use the same executable for all measured phases".into());
     }
     match args.phase {
         Phase::Before => observe::measure(root, &receipt, false),
         Phase::Merge => observe::merge(root, &receipt),
         Phase::After => observe::measure(root, &receipt, true),
-        Phase::Replay => {
+        Phase::Replay | Phase::Compare => {
             if source::historical(&args.input)? != receipt.source {
                 return Err("source replay disagrees with receipt".into());
             }
-            observe::replay(root, &receipt)
+            if matches!(args.phase, Phase::Compare) {
+                observe::compare(root, &receipt)
+            } else {
+                observe::replay(root, &receipt)
+            }
         }
         Phase::Build => unreachable!(),
     }
