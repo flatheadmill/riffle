@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use raddle::{Child, Group, GroupReader, RaddlePlugin};
-use riffle::query::{ExistsPlan, RowPredicate as Row, SpatialPredicate, SpatialQuery};
+use riffle::query::{ExistsPlan, QueryParser, RowPredicate as Row, SpatialPredicate, SpatialQuery};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,6 +21,8 @@ use tantivy::{Index, IndexWriter, Searcher, SegmentPlugin, TantivyDocument, Term
 type Ids = BTreeSet<String>;
 const DELETE: [&str; 2] = ["osm:n357080717", "fixture:true"];
 const CROSS: &str = "osm:w172454823";
+const SAME: &str = "tags:$exists(key:amenity AND value:school)";
+const SEPARATE: &str = "tags:$exists(key:amenity) AND tags:$exists(value:school)";
 
 #[derive(Deserialize)]
 struct Feature {
@@ -247,6 +249,41 @@ fn check(index: &Index, expected: &Oracle, raddle_first: bool, stage: &str) -> t
         .cloned()
         .collect();
     assert_eq!(hits(&searcher, id, &both)?, controls);
+
+    // The same stable-ID oracle and lifecycle apply to the language surface.
+    let parser = QueryParser::for_index(index, vec![]);
+    let search = |text: &str| hits(&searcher, id, &*parser.parse_query(text).unwrap());
+    assert_eq!(search(SAME)?, expected.same);
+    assert_eq!(search(SEPARATE)?, expected.separate);
+    assert_eq!(
+        search(&format!("* AND -{SAME}"))?,
+        &expected.all - &expected.same
+    );
+    let split = r#"source_id:"fixture:split""#;
+    let split_id = Ids::from(["fixture:split".into()]);
+    assert_eq!(
+        search(&format!("{SAME} OR {split}"))?,
+        &expected.same | &split_id
+    );
+    assert_eq!(search(&format!("{split} AND {SEPARATE}"))?, split_id);
+    assert_eq!(
+        search(&format!(
+            "{SAME} AND geometry:$intersects(-1 -1, 1 -1, 1 1, -1 1)"
+        ))?,
+        controls
+    );
+
+    // The split parent and the true controls are colocated, but disjoint.
+    // Copying an outer condition into the inner population would empty the join.
+    let join = |outer: &str, inner: &str| {
+        search(&format!(
+            "{outer} AND geometry:$within(1km, $query({inner}))"
+        ))
+    };
+    assert_eq!(join(SAME, split)?, controls);
+    assert_eq!(join(split, SAME)?, split_id);
+    assert!(join(split, &format!("{split} AND {SAME}"))?.is_empty());
+
     println!(
         "exists-stage {}",
         json!({"stage":stage,"created_raddle_first":raddle_first,

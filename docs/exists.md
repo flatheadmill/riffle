@@ -2,8 +2,33 @@
 
 A feature with rows `(amenity,cafe)` and `(name,school)` has the key
 `amenity` and a value `school`, but no **one row** with both. Use one
-`riffle::query::ExistsPlan` for the correlated test. It implements Tantivy
-`Query`; no new text syntax is enabled.
+`riffle::query::ExistsPlan` for the correlated test. Riffle's `QueryParser`
+resolves each `$exists` call to one such plan before opening any segments.
+
+```text
+tags:$exists(key:amenity AND value:school)
+tags:$exists(key:amenity) AND tags:$exists(value:school)
+```
+
+Only the second query matches the split rows above. The field before
+`$exists(` must explicitly name a Raddle group, not a JSON field or a
+field group. Inside the call, write one or more indexed string equalities
+separated by `AND`. Values use ordinary bare or quoted literal escapes,
+then compare exactly, without tokenization or folding. Quote spaces,
+keywords and operator-like values, e.g. `value:"high school"`, `value:'OR'`
+or `value:"*"`. The empty string `""` is a value, not a missing child.
+There is no row-level OR, negation, nesting, presence or range syntax.
+Even identical calls remain separate clauses and can contribute separate
+parent scores. Repeated matching rows within a call cannot.
+
+Combine the **parents** with ordinary queries, for example
+`* AND -tags:$exists(key:amenity AND value:school)`. A required call
+filters the candidates counted against a sibling `$fuzzy` bound. A call
+beside a spatial join filters the outer documents; put it inside `$query`
+to filter the inner ones. Malformed or unresolved calls fail the entire
+query, including under exclusion.
+
+The equivalent typed queries implement Tantivy `Query`:
 
 ```rust
 use riffle::query::{ExistsPlan, RowPredicate};
@@ -25,8 +50,8 @@ let separate = BooleanQuery::intersection(vec![
 
 Each plan names a group and a nonempty conjunction of local children.
 `RowPredicate::equal` tests exact, case-sensitive UTF-8 on an indexed
-string. For a schema with an unsigned child, e.g.
-`RowPredicate::u64_range("year", 2019, 2021)`, both endpoints are included.
+string. Unsigned ranges are available only through the typed API:
+`RowPredicate::u64_range("year", 2019, 2021)` includes both endpoints.
 Resolution checks the bounds before converting to u64. Empty formulas,
 unknown groups or children, unindexed strings, wrong scalar types, inverted
 bounds and overflow are errors, even if there are no segments. Missing is
@@ -55,8 +80,9 @@ not a proposed replacement for named-places.
 Register both the spatial plugin and `RaddlePlugin` at creation. Register the
 same set on reopen before writing, merging or collecting garbage. The test
 uses both creation orders, reverses registration on reopen and interleaves
-deletion, merge and GC with fresh reads. It compares stable IDs to direct
-source-map lookups and checks spatial intersection and parent exclusion.
+deletion, merge and GC with fresh reads. It compares stable IDs from text
+and typed plans to direct source-map lookups and checks spatial intersection,
+both sides of a spatial join and parent exclusion.
 Do not add Raddle to an existing spatial index, or open the combined index
 for maintenance with Riffle's spatial-only helpers or merge CLI.
 

@@ -25,6 +25,12 @@ calls fail strictly. Lenient syntax recovery on an extension returns
 diagnostics and a non-executable `InvalidExtension` marker rather than
 dropping the call and widening the surviving query.
 
+`tags:$exists(key:amenity AND value:school)` produces one
+`UserInputLeaf::RowExists` with an ordered list of string equalities, not
+a Boolean subtree. A field group cannot supply or override the group name.
+Rewriting preserves separate calls even when identical. Tantivy's `field:*`
+still produces the distinct `UserInputLeaf::Exists` leaf.
+
 The grammar recognizes spatial syntax independently of execution support.
 The query engine decides which predicates are supported by each surface.
 

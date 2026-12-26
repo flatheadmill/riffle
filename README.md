@@ -27,9 +27,11 @@ twelve search replies byte for byte.
 
 ## Repeated rows
 
-[Exact same-row membership](docs/exists.md) shows the typed `ExistsPlan`
-query and a separate combined Raddle and S2 fixture. This is a programmatic
-API, not a new parser feature or a change to the named-places schema.
+On a Raddle group, `tags:$exists(key:amenity AND value:school)` requires
+both values in **one row**. Two `$exists` calls can match different rows.
+See [exact same-row membership](docs/exists.md) for the typed API and
+combined Raddle/S2 fixture. The named-places `tags` field is ordinary JSON,
+not a Raddle group.
 
 ## Dependencies
 
