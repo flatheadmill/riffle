@@ -58,3 +58,7 @@ For a combined index, pass [one application-owned plugin
 factory](docs/exists.md#one-plugin-declaration-per-index) to
 `create_index_with_plugins` and `open_index_with_plugins`. The spatial
 query and join interfaces are in `riffle::query`.
+
+To search independently built candidates together, see [composing closed
+indexes](docs/composition.md) for byte-preserving imports, rewriting merges,
+validation and the reader-lifetime limit during collection.
