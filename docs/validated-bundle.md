@@ -5,6 +5,10 @@ lookup on an existing Searcher fell from 105.903 ms to about 45 µs. The
 structural check now takes place when the segment reader is constructed,
 not when a scorer opens a group. Creating the reader still took 102.763 ms.
 This favors reusing a Searcher, not opening a new one for each query.
+For orientation, the baseline index open plus one school query was about
+106.6 ms, versus about 103.3 ms after retention. Those independent warm
+figures suggest little benefit for a process that opens once, queries once
+and exits; the large gain belongs to repeated queries on one Searcher.
 
 ## Which state is shared?
 
@@ -26,6 +30,12 @@ extensions identify one immutable state on that segment reader. Clones
 share it. A fresh reader validates again, even for the same segment UUID.
 There is no cross-index lookup or way for an application to supply a
 different bundle to a scorer.
+
+An opted-in plugin must capture every declared component it will later read,
+or deliberately leave that component absent. A retained owner never falls
+back to the directory for an omitted file. Finishing currently runs serially
+across segments after capture; parallel validation is a possible later
+optimization, not part of this contract.
 
 `GroupReader::open` borrows this structure but creates a separate row
 domain. Two wrappers over the same bytes cannot mix row matches. Each
@@ -111,7 +121,11 @@ initial Searcher took 103.255 ms **including** 102.763 ms for manual reader
 construction. An explicit reload with no changes took 93.172 ms. Each
 constructed one new segment reader and performed one structural validation.
 A reload currently reconstructs all searchable segments, so frequent
-refreshes can still pay for scanning the whole corpus. The comparison
+refreshes can still pay for scanning the whole corpus. Commits that apply
+deletes also construct temporary segment readers and pay the same eager
+validation for each touched segment. These construction and reload figures
+are warm: the compacted reader validates the full 125.5 MB Raddle bundle, so
+cold-cache construction is bounded by reading those files. The comparison
 process peaked at 628,817,920 resident bytes, including source checks, ID
 retrieval, mapped data and overlapping readers, not just retained state.
 
