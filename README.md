@@ -47,7 +47,7 @@ workspace root `Cargo.toml`:
 
 ```toml
 [patch.crates-io]
-tantivy-common = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
+tantivy-common = { git = "https://github.com/flatheadmill/tantivy.git", rev = "a6a086c8cc703fecdee09d4c480a5a734c77e96c" }
 ```
 
 Cargo ignores patches in dependencies. This patch makes the spatial crate use

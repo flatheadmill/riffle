@@ -7,7 +7,7 @@ The earlier single-image Level 001 kernel is historical evidence at
 The independent missing-plugin merge guard (`35c6f0eda`) is not a dependency.
 
 This crate uses the public plugin interface at Tantivy
-`37bef7c463300acd5882699cff3e05bfd81dc8e5`. The v0 type name, schema hash
+`a6a086c8cc703fecdee09d4c480a5a734c77e96c`. The v0 type name, schema hash
 preimage, component names and logical byte format are unchanged. Engine-private
 mapping access is replaced with public parent iteration and permutation inversion.
 Tests use public segment/directory construction and production UUID generation.

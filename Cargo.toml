@@ -3,8 +3,8 @@ members = ["query-grammar", "crates/raddle"]
 resolver = "2"
 
 [workspace.dependencies]
-tantivy = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
-common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
+tantivy = { git = "https://github.com/flatheadmill/tantivy.git", rev = "a6a086c8cc703fecdee09d4c480a5a734c77e96c" }
+common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "a6a086c8cc703fecdee09d4c480a5a734c77e96c" }
 
 [package]
 name = "riffle"
@@ -102,4 +102,4 @@ sha2 = "0.10"
 tempfile = "3"
 
 [patch.crates-io]
-tantivy-common = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
+tantivy-common = { git = "https://github.com/flatheadmill/tantivy.git", rev = "a6a086c8cc703fecdee09d4c480a5a734c77e96c" }
