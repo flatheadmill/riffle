@@ -84,7 +84,7 @@ query-grammar = { package = "riffle-query-grammar", path = "query-grammar" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 tantivy = { git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
-tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "ee0b9820d6fb355b40cd772a173af529b68505e3" }
+tantivy-spatial = { git = "https://github.com/flatheadmill/tantivy.git", rev = "53ed643d4d1a579cf6ebd812636792d486f3d33b" }
 clap = { version = "4", features = ["derive"] }
 common = { package = "tantivy-common", git = "https://github.com/flatheadmill/tantivy.git", rev = "37bef7c463300acd5882699cff3e05bfd81dc8e5" }
 sha2 = "0.10"

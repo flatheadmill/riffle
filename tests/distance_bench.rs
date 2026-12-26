@@ -47,17 +47,12 @@ fn point(x: f64, y: f64) -> Value {
     json!({"type": "Point", "coordinates": [x,y]})
 }
 
-fn run(index: &Path, manifest: &Path, out: &Path, filter: Option<&str>, success: bool) {
-    run_walk(index, manifest, out, filter, "flood", None, success);
-}
-
-fn run_walk(
+fn run(
     index: &Path,
     manifest: &Path,
     out: &Path,
     filter: Option<&str>,
-    walk: &str,
-    docids: Option<&str>,
+    storage: &[&str],
     success: bool,
 ) {
     let mut args = vec![
@@ -66,8 +61,6 @@ fn run_walk(
         index.to_str().unwrap(),
         "--queries",
         manifest.to_str().unwrap(),
-        "--walk",
-        walk,
         "--repeats",
         "2",
         "--out",
@@ -76,20 +69,61 @@ fn run_walk(
     if let Some(filter) = filter {
         args.extend(["--filter", filter]);
     }
-    match docids {
-        Some("blocks") => args.extend(["--docids", "sidecar", "--blocks"]),
-        Some(mode) => args.extend(["--docids", mode]),
-        None => {}
-    }
+    args.extend_from_slice(storage);
     invoke("distance-bench", &args, success);
 }
 
+fn reference(index: &Path, manifest: &Path, out: &Path) {
+    invoke(
+        "distance-bench",
+        &[
+            "reference",
+            "--dir",
+            index.to_str().unwrap(),
+            "--queries",
+            manifest.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+        true,
+    );
+}
+
+// Use all live complete values, not a different invocation of the indexed search.
+fn check_run(out: &Path, reference: &Path) -> Value {
+    let expected = read(&reference.join("reference.json"));
+    let actual = read(&out.join("run.json"));
+    assert_eq!(expected["scope"], "complete live corpus");
+    for key in [
+        "index_meta_sha256",
+        "source_ingest_sha256",
+        "query_manifest_sha256",
+        "segments",
+    ] {
+        assert_eq!(actual[key], expected[key], "{key}");
+    }
+    let rows = actual["results"].as_array().unwrap();
+    let answers = expected["results"].as_array().unwrap();
+    assert_eq!(rows.len(), answers.len());
+    for (row, answer) in rows.iter().zip(answers) {
+        assert_eq!(row["query"], answer["query"]);
+        assert_eq!(row["hits"], answer["hits"]);
+        assert_eq!(row["result_file"], answer["result_file"]);
+        let file = row["result_file"].as_str().unwrap();
+        assert_eq!(hash(&out.join(file)), row["result_sha256"]);
+        assert_eq!(
+            fs::read(out.join(file)).unwrap(),
+            fs::read(reference.join(file)).unwrap(),
+            "{file}"
+        );
+    }
+    actual
+}
+
 fn check_segments(index: &Path, manifest: &Path, reference: &Path, filter: &str) {
-    let prior = read(&reference.join("run.json"));
-    let merged = prior["segments"].as_array().unwrap().len() == 1;
     for (path, clients) in [("direct", 1), ("searcher", 2)] {
         for workers in [1, 2] {
-            let out = reference.join(format!("{path}-{workers}"));
+            let out = reference.join(format!("{filter}-{path}-{workers}"));
             invoke(
                 "distance-bench",
                 &[
@@ -113,8 +147,9 @@ fn check_segments(index: &Path, manifest: &Path, reference: &Path, filter: &str)
                 ],
                 true,
             );
-            let run = read(&out.join("run.json"));
-            assert_eq!(run["segments"], prior["segments"]);
+            let run = check_run(&out, reference);
+            let merged = run["segments"].as_array().unwrap().len() == 1;
+            assert_eq!(run["filter"], filter);
             assert_eq!(run["path"], path);
             assert_eq!(run["workers"], workers);
             assert_eq!(
@@ -123,8 +158,6 @@ fn check_segments(index: &Path, manifest: &Path, reference: &Path, filter: &str)
             );
             assert_eq!(run["results"].as_array().unwrap().len(), 3);
             for row in run["results"].as_array().unwrap() {
-                let file = row["result_file"].as_str().unwrap();
-                assert_eq!(hash(&out.join(file)), hash(&reference.join(file)));
                 let measurement = &row["measurement"];
                 let batches = measurement["clients"].as_array().unwrap();
                 assert_eq!(batches.len(), clients);
@@ -142,43 +175,56 @@ fn check_segments(index: &Path, manifest: &Path, reference: &Path, filter: &str)
     }
 }
 
-fn check_occupied(index: &Path, manifest: &Path, flood: &Path, out: &Path, filter: Option<&str>) {
-    for mode in ["ignore", "sidecar", "blocks"] {
-        let dest = out.with_extension(mode);
-        run_walk(index, manifest, &dest, filter, "occupied", Some(mode), true);
-        let report = read(&dest.join("run.json"));
-        if mode == "blocks" {
+fn check_variants(
+    index: &Path,
+    manifest: &Path,
+    reference: &Path,
+    out: &Path,
+    filter: Option<&str>,
+) -> Value {
+    run(index, manifest, out, filter, &[], true);
+    let ignore = check_run(out, reference);
+    assert_eq!(ignore["docids"], "ignore");
+    assert!(ignore["blocks"].is_null());
+    check_diagnostics(&ignore);
+    for blocks in [false, true] {
+        let dest = out.join(if blocks { "blocks" } else { "sidecar" });
+        let mut storage = vec!["--docids", "sidecar"];
+        if blocks {
+            storage.push("--blocks");
+        }
+        run(index, manifest, &dest, filter, &storage, true);
+        let report = check_run(&dest, reference);
+        assert_eq!(report["docids"], "sidecar");
+        assert_eq!(report["filter"], ignore["filter"]);
+        if blocks {
             assert!(report["blocks"]["fields"].as_u64().unwrap() > 0);
             assert!(report["blocks"]["list_bytes"].as_u64().unwrap() > 0);
-            compare_occupied(flood, &dest, "sidecar");
         } else {
             assert!(report["blocks"].is_null());
-            compare_occupied(flood, &dest, mode);
+        }
+        check_diagnostics(&report);
+        // The reference skips deletions entirely. Compare raw deleted hits across storage modes.
+        for (result, prior) in report["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(ignore["results"].as_array().unwrap())
+        {
+            assert_eq!(
+                result["repetitions"][0]["deleted_doc_addresses"],
+                prior["repetitions"][0]["deleted_doc_addresses"]
+            );
         }
     }
+    ignore
 }
 
-fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
-    let expected = read(&flood.join("run.json"));
-    let actual = read(&out.join("run.json"));
-    assert_eq!(actual["walk"], "occupied");
-    assert_eq!(actual["docids"], mode);
-    assert_eq!(expected["docids"], "ignore");
-    assert_eq!(actual["index_meta_sha256"], expected["index_meta_sha256"]);
-    assert_eq!(actual["filter"], expected["filter"]);
-    for (result, prior) in actual["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(expected["results"].as_array().unwrap())
-    {
-        let file = result["result_file"].as_str().unwrap();
-        assert_eq!(
-            fs::read(out.join(file)).unwrap(),
-            fs::read(flood.join(file)).unwrap()
-        );
-        assert_eq!(result["hits"], prior["hits"]);
-        assert!(result["flood_cover"].is_null());
+fn check_diagnostics(report: &Value) {
+    assert_eq!(report["version"], 2);
+    assert_eq!(report["walk"], "occupied");
+    for result in report["results"].as_array().unwrap() {
+        assert!(result.get("flood_cover").is_none());
         assert!(result["adaptive_query_cells"].as_u64().unwrap() > 0);
         assert!(result["query_hierarchy_nodes"].as_u64().unwrap() > 0);
         let levels = result["query_boundary_leaf_levels"].as_array().unwrap();
@@ -186,18 +232,24 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
         let leaves = levels.iter().map(|v| v.as_u64().unwrap()).sum::<u64>();
         assert!(leaves > 0 && leaves <= result["query_hierarchy_nodes"].as_u64().unwrap());
         assert_eq!(result["occupied_walk"]["range_acceptance"], true);
-        assert_eq!(
-            result["repetitions"][0]["deleted_doc_addresses"],
-            prior["repetitions"][0]["deleted_doc_addresses"]
-        );
         let mut added = 0;
         for segment in result["diagnostic_replay"]["segments"].as_array().unwrap() {
-            assert_eq!(segment["covering"]["range_lookups"], 0);
-            assert_eq!(segment["covering"]["documents_added"], 0);
+            assert_eq!(segment.get("intersects_elapsed_ns"), Some(&Value::Null));
+            assert!(segment.get("covering").is_none());
+            assert!(segment.get("flood").is_none());
+            assert!(segment["containment"]["complete_member_contains_tests"].is_u64());
             for phase in ["containment", "occupied"] {
-                added += segment[phase]["documents_added"].as_u64().unwrap();
+                let count = |key: &str| segment[phase][key].as_u64().unwrap();
+                assert_eq!(
+                    count("clipped_shape_refs"),
+                    count("document_lookups") + count("seen_skips")
+                );
+                assert!(
+                    count("settled_document_skips") + count("filtered_skips")
+                        <= count("document_lookups")
+                );
+                added += count("documents_added");
             }
-            assert!(segment["flood"].is_null());
             let occupied = &segment["occupied"];
             let acceptance = &occupied["acceptance"];
             let count = |key: &str| acceptance[key].as_u64().unwrap();
@@ -235,7 +287,7 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
                     + count("bulk_repeat_skips")
                     + count("bulk_documents_added")
             );
-            if mode == "ignore" {
+            if report["docids"] == "ignore" {
                 assert_eq!(work("sidecar_settled_leaves"), 0);
                 assert_eq!(work("precheck_sidecar_refs"), 0);
                 assert_eq!(work("leaf_decodes"), work("leaf_prechecks"));
@@ -271,13 +323,6 @@ fn compare_occupied(flood: &Path, out: &Path, mode: &str) {
                 work("queue_pops") + work("empty_lookups"),
                 6 + 4 * work("range_splits")
             );
-            if segment["containment"]["complete_member_contains_tests"]
-                .as_u64()
-                .unwrap()
-                > 0
-            {
-                assert!(segment["containment"]["component_crossing_edges"].is_null());
-            }
         }
         assert_eq!(
             added,
@@ -411,7 +456,12 @@ fn test_distance_bench_lifecycle() {
     let specification = json!({"version":1, "queries":queries});
     write(&manifest, &specification);
     let fresh = root.join("fresh-run");
-    run(&index, &manifest, &fresh, None, true);
+    let direct = root.join("direct");
+    reference(&index, &manifest, &direct);
+    let report = check_variants(&index, &manifest, &direct, &fresh, None);
+    let invalid = root.join("blocks-without-sidecar");
+    run(&index, &manifest, &invalid, None, &["--blocks"], false);
+    assert!(!invalid.exists());
     let expected = json!([1, 6, 8, 9, 10, 11, 12, 14]);
     assert_eq!(read(&fresh.join("box.ids.json")), expected);
     assert_eq!(
@@ -419,15 +469,7 @@ fn test_distance_bench_lifecycle() {
         json!([1, 6, 9, 10, 11, 12])
     );
     assert_eq!(read(&fresh.join("line.ids.json")), expected);
-    check_occupied(
-        &index,
-        &manifest,
-        &fresh,
-        &root.join("fresh-occupied"),
-        None,
-    );
-    check_segments(&index, &manifest, &fresh, "none");
-    let report = read(&fresh.join("run.json"));
+    check_segments(&index, &manifest, &direct, "none");
     assert_eq!(report["filter"], "none");
     assert_eq!(report["index_meta_sha256"], original_meta);
     assert_eq!(
@@ -456,39 +498,8 @@ fn test_distance_bench_lifecycle() {
                 .to_bits()
         )
     );
-    assert!(report["results"][0]["occupied_walk"].is_null());
     assert!(report["segments"].as_array().unwrap().len() > 1);
-    let added: u64 = report["results"][0]["diagnostic_replay"]["segments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|segment| {
-            ["containment", "covering", "flood"]
-                .map(|phase| segment[phase]["documents_added"].as_u64().unwrap())
-        })
-        .sum();
-    assert_eq!(added, 8);
 
-    let direct = root.join("direct");
-    invoke(
-        "distance-bench",
-        &[
-            "reference",
-            "--dir",
-            index.to_str().unwrap(),
-            "--queries",
-            manifest.to_str().unwrap(),
-            "--out",
-            direct.to_str().unwrap(),
-        ],
-        true,
-    );
-    for name in ["box", "point", "line"] {
-        assert_eq!(
-            read(&direct.join(format!("{name}.ids.json"))),
-            read(&fresh.join(format!("{name}.ids.json")))
-        );
-    }
     let direct_report = read(&direct.join("reference.json"));
     assert_eq!(direct_report["scope"], "complete live corpus");
     assert_eq!(direct_report["population_documents"], 11);
@@ -875,7 +886,9 @@ fn test_distance_bench_lifecycle() {
         true,
     );
     let merged = root.join("merged-run");
-    run(&index, &manifest, &merged, None, true);
+    let merged_reference = root.join("merged-reference");
+    reference(&index, &manifest, &merged_reference);
+    let merged_report = check_variants(&index, &manifest, &merged_reference, &merged, None);
     let merged_listings = root.join("merged-listings");
     invoke(
         "distance-bench",
@@ -894,26 +907,13 @@ fn test_distance_bench_lifecycle() {
         canonical_members(&fresh_listings),
         canonical_members(&merged_listings)
     );
-    check_occupied(
-        &index,
-        &manifest,
-        &merged,
-        &root.join("merged-occupied"),
-        None,
-    );
     for name in ["box", "point", "line"] {
         assert_eq!(
             read(&merged.join(format!("{name}.ids.json"))),
             read(&fresh.join(format!("{name}.ids.json")))
         );
     }
-    assert_eq!(
-        read(&merged.join("run.json"))["segments"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(merged_report["segments"].as_array().unwrap().len(), 1);
     let merged_export = root.join("merged.jsonl");
     export(&index, &merged_export, None, true);
     assert_eq!(
@@ -945,35 +945,27 @@ fn test_distance_bench_lifecycle() {
     );
     assert!(!deleted_listings.exists());
     let deleted = root.join("deleted-run");
-    run(&index, &manifest, &deleted, None, true);
-    check_occupied(
-        &index,
-        &manifest,
-        &deleted,
-        &root.join("deleted-occupied"),
-        None,
-    );
+    let deleted_reference = root.join("deleted-reference");
+    reference(&index, &manifest, &deleted_reference);
+    let deleted_report = check_variants(&index, &manifest, &deleted_reference, &deleted, None);
     assert_eq!(
         read(&deleted.join("box.ids.json")),
         json!([1, 8, 9, 10, 11, 12, 14])
     );
-    check_segments(&index, &manifest, &deleted, "none");
-    let deleted_report = read(&deleted.join("run.json"));
+    check_segments(&index, &manifest, &deleted_reference, "none");
     assert_eq!(
         deleted_report["results"][0]["repetitions"][0]["deleted_hits_removed"],
         1
     );
     let filtered = root.join("deleted-live");
-    run(&index, &manifest, &filtered, Some("live"), true);
-    check_occupied(
+    let filtered_report = check_variants(
         &index,
         &manifest,
+        &deleted_reference,
         &filtered,
-        &root.join("live-occupied"),
         Some("live"),
     );
-    check_segments(&index, &manifest, &filtered, "live");
-    let filtered_report = read(&filtered.join("run.json"));
+    check_segments(&index, &manifest, &deleted_reference, "live");
     assert_eq!(filtered_report["filter"], "live");
     assert_eq!(
         filtered_report["results"][0]["repetitions"][0]["deleted_hits_removed"],
@@ -990,14 +982,21 @@ fn test_distance_bench_lifecycle() {
     bad["queries"][0]["sha256"] = json!("0".repeat(64));
     write(&manifest, &bad);
     let failed = root.join("bad-hash");
-    run(&index, &manifest, &failed, None, false);
+    run(&index, &manifest, &failed, None, &[], false);
     assert!(!failed.exists());
     bad = specification.clone();
     bad["queries"][0]["radians_bits"] = json!("7ff0000000000000");
     write(&manifest, &bad);
-    run(&index, &manifest, &root.join("bad-distance"), None, false);
+    run(
+        &index,
+        &manifest,
+        &root.join("bad-distance"),
+        None,
+        &[],
+        false,
+    );
     write(&manifest, &specification);
-    run(&index, &manifest, &fresh, None, false);
+    run(&index, &manifest, &fresh, None, &[], false);
     assert_eq!(read(&fresh.join("run.json")), report);
 
     let plane = root.join("plane");
@@ -1020,7 +1019,7 @@ fn test_distance_bench_lifecycle() {
     assert_eq!(plane_receipt["accepted"], 2);
     assert_eq!(plane_receipt["lines_read"], 6);
     let plane_run = root.join("plane-run");
-    run(&plane, &manifest, &plane_run, None, false);
+    run(&plane, &manifest, &plane_run, None, &[], false);
     assert!(!plane_run.exists());
 }
 
