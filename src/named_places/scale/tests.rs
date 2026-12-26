@@ -125,3 +125,34 @@ fn batch_receipt_is_bound_to_the_generation_and_source_answers() -> Result<()> {
     assert!(observe::replay(&root, &receipt).is_err());
     Ok(())
 }
+
+#[test]
+fn replay_requires_the_exact_saved_query_set() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let input = temp.path();
+    let manifest = fixture(input)?;
+    let root = input.join("run");
+    build(input, &root, source::scan(input, &manifest, 3, 21500)?, 0)?;
+    let receipt: Receipt = serde_json::from_slice(&fs::read(root.join("receipt.json"))?)?;
+    observe::measure(&root, &receipt, false)?;
+    observe::merge(&root, &receipt)?;
+    observe::measure(&root, &receipt, true)?;
+    observe::replay(&root, &receipt)?;
+
+    // The last sidecar has no successor hash to catch an extra or renamed query.
+    let after = root.join("after.json");
+    let mut evidence: Value = serde_json::from_slice(&fs::read(&after)?)?;
+    evidence["warm_queries"]["extra"] = evidence["warm_queries"]["same"].clone();
+    for rename in [false, true] {
+        if rename {
+            evidence["warm_queries"]
+                .as_object_mut()
+                .unwrap()
+                .remove("same");
+        }
+        fs::write(&after, serde_json::to_vec(&evidence)?)?;
+        let err = observe::replay(&root, &receipt).unwrap_err();
+        assert_eq!(err.to_string(), "receipt replay query set mismatch");
+    }
+    Ok(())
+}

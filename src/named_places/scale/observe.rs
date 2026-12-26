@@ -485,16 +485,26 @@ pub(super) fn replay(root: &Path, receipt: &Receipt) -> Result<()> {
     check_keys(&searcher, &receipt.source)?;
     groups(&searcher, receipt)?;
     let current = queries(&searcher, profile()?.1, &receipt.source, 0)?;
-    for (key, result) in current.as_object().ok_or("missing replay queries")? {
-        for phase in [&before, &after] {
-            let saved = &phase["warm_queries"][key];
+    let current = current.as_object().ok_or("missing replay queries")?;
+    for phase in [&before, &after] {
+        let queries = phase["warm_queries"]
+            .as_object()
+            .ok_or("missing saved queries")?;
+        if queries.len() != current.len() || !current.keys().all(|key| queries.contains_key(key)) {
+            return Err("receipt replay query set mismatch".into());
+        }
+        if phase["checked_keys"] != receipt.source.keys.len()
+            || phase["reverse_verified"] != true
+            || phase["max_candidates"] != CAP
+        {
+            return Err("receipt replay query controls mismatch".into());
+        }
+        for (key, result) in current {
+            let saved = &queries[key];
             if saved["query"] != result["query"]
                 || saved["ids"] != result["ids"]
                 || saved["count"] != result["count"]
                 || saved["ids_sha256"] != result["ids_sha256"]
-                || phase["checked_keys"] != receipt.source.keys.len()
-                || phase["reverse_verified"] != true
-                || phase["max_candidates"] != CAP
                 || saved["samples"]
                     .as_array()
                     .is_none_or(|s| s.len() != REPEATS)

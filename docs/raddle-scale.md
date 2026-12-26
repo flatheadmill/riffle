@@ -7,6 +7,12 @@ Source: © OpenStreetMap contributors (ODbL), via Geofabrik. See
 
 ## Reproduce
 
+Run the feature-enabled tests without the historical data:
+
+```sh
+cargo test --locked --offline --workspace --features raddle-scale
+```
+
 Use an existing local conversion of that snapshot and a fresh experiment
 directory **outside** the conversion. Allow space for both segment layouts
 at once (at least 2 GB free for this run).
@@ -49,7 +55,8 @@ Do not use the spatial-only merge command on this profile.
   failures and checks every retired file against disk and the managed list.
   It does not issue a trailing commit that could clear the payload.
 * **Replay** repeats the source scan, checks the evidence chain and compacted
-  inventory, and compares fresh results with both sets of recorded answers.
+  inventory, and requires both saved layouts to have exactly the same query
+  names and answers as the fresh run.
   Save the reported `after.json` digest independently. A new build has new
   segment IDs and timings; compare with the anchor below only when replaying
   that particular run. The chain cannot authenticate its own last file.
@@ -82,11 +89,12 @@ millimetres in the receipt are rounded estimates, not a precision claim.
 * Within 450 m, the single school row finds 10; separate scopes find 12.
   The extra two are `osm:w172454823` and `osm:w247163397`. The farthest
   inside and nearest outside are approximately 395 m and 497 m.
-* For `Elementray`, a separate ASCII single-token edit calculation on source
-  labels finds 155 parents. The run also checks the entire statewide fuzzy
-  ID set. Within 640 m there are 13: six with `amenity=school`, seven without.
-  Five of the seven have `building=school`. The corresponding cut lies
-  between approximately 586 m and 706 m.
+* For `Elementray`, the oracle reuses production `labels()` to select source
+  labels. A separate ASCII single-token edit calculation finds 155 parents.
+  The run checks the entire statewide fuzzy ID set. Within 640 m there are
+  13: six with `amenity=school`, seven without. Five of the seven have
+  `building=school`. The corresponding cut lies between approximately 586 m
+  and 706 m.
 
 The 450 m queries and Riverside are executable text. The four 640 m controls
 use a typed `SpatialExecutor` with the verified fuzzy/row predicate as the
@@ -112,7 +120,7 @@ matched the exact pole pair.
 | --- | ---: | ---: |
 | Source preflight | 3.481 | 37,421,056 |
 | Ingest through writer shutdown and sync | 43.970 | 746,160,128 |
-| Single merge, including source group validation | 8.415 | 811,663,360 |
+| Single merge, including source group validation and collection of retired files | 8.415 | 811,663,360 |
 
 RSS is the macOS process high-water mark, not a heap measurement or a writer
 budget. The preflight value is the reading just before ingest. The ingest
@@ -170,8 +178,10 @@ medians of three sums across all segments.
 Each query is primed by verifying all IDs (by a count for poles, whose
 IDs are checked separately). We time three `searcher.search` calls with
 `Count`, including weight creation, scoring and lazy opens but not parsing
-or fetching stored documents. The feature enables a process-wide counter
-of group opens. Both layouts time Raddle first in plugin registration order.
+or fetching stored documents. The group-open counter is process-wide. Its
+deltas are exact per query here because the measurement phases run searches
+on a single thread with no concurrent opens. Both layouts time Raddle first
+in plugin registration order.
 Columns are independent medians; timings from different passes are not
 additive.
 
@@ -195,6 +205,12 @@ additive.
 | I-90, same row, 450 m | 705.191 / 1,250.432 | 341.022 / 23.538 |
 | I-90, separate, 450 m | 870.480 / 1,276.799 | 543.053 / 34.108 |
 
+In the text joins the planner copies each required outer `$exists` into the
+spatial join and keeps it in the enclosing Boolean query. The two evaluations
+explain the compacted I-90 counts: two outer opens plus one inner for the
+same-row case, four outer plus one inner for separate scopes. Retaining a
+validated bundle would avoid repeat validation, not duplicate evaluation.
+
 The drop in system time is consistent with fewer spatial mappings. This
 experiment does not isolate their cost. Two layouts are not a scaling curve,
 and two indexed strings say nothing about numeric children or range scans.
@@ -203,9 +219,10 @@ and two indexed strings say nothing about numeric children or range scans.
 
 The test was whether opening the group takes more than half the warm
 compacted time for one `$exists`. It does, even for the pole posting list.
-An open still validates the five-file, 125.5 MB bundle. The warm result is
-an optimistic baseline, not a cold-cache estimate. A separately timed open
-can slightly exceed a query including one open.
+Opening and validating the five-file, 125.5 MB bundle appears to account for
+essentially the entire compacted school `$exists` query. The independent
+medians are not additive: a separately timed open can slightly exceed the
+query that includes it. This is a warm baseline, not a cold-cache estimate.
 
 The smallest follow-up to test is retaining one validated immutable bundle
 and its file slices for the lifetime of a segment reader. Keep live-document

@@ -1,5 +1,5 @@
-//! A source-only check of the I-90 witnesses. No index, postings, spatial
-//! library, or search results participate in the distance or label tests.
+//! The I-90 checks use source geometry and properties, not the index.
+//! Label selection reuses production `labels()`; edit distance is independent.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -143,6 +143,7 @@ pub(super) struct Suite {
 impl Suite {
     pub fn verify(&self) -> Result<()> {
         if self.ways.len() != 676
+            || self.fuzzy.len() != 155
             || self.same.inside.len() != 10
             || self.separate.inside.len() != 12
             || !self.same.ids().is_subset(&self.separate.ids())
