@@ -3,8 +3,25 @@
 Riffle supplies spatial indexing, queries and joins through Tantivy's segment
 plugin and query interfaces.
 
-The [named places quickstart](docs/named-places.md) builds a complete tagged
-South Dakota index and queries parks, rivers, towns and roads across segments.
+## Named places quickstart
+
+Which Riverside Park is within 200 feet of the James River, even if you
+misspell both names? Start with a local [South Dakota OSM
+extract](https://download.geofabrik.de/north-america/us/south-dakota-latest.osm.pbf),
+Python 3.11+, osmium-tool and Rust with Cargo. From this checkout, choose a
+**new directory outside Git**:
+
+```sh
+python3 scripts/quickstart.py "$HOME/Downloads/south-dakota-latest.osm.pbf" "$HOME/riffle-sd"
+```
+
+This builds the release binaries, converts the snapshot, indexes it in bounded
+batches and checks searches before and after compaction. Copy the printed
+search commands to explore the result. The download changes over time; only
+the retained 2025 snapshot has a fixed answer key. See [named places:
+quickstart, disk use and recovery](docs/named-places.md#quickstart).
+
+## Dependencies
 
 The current dependencies use fixed Git revisions. Tantivy and `tantivy-common`
 come from the same revision; `tantivy-spatial` comes from a separate revision of

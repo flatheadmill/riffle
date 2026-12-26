@@ -6,19 +6,76 @@ Names, parks, rivers and towns are search predicates, not conversion filters.
 This replaces the old city/town/village FeatureCollection and `--name --bbox`
 example. Old indexes need rebuilding.
 
-## Build
+## Quickstart
 
-Use Python 3.11+ (standard library), osmium-tool (tested with 1.19.1,
-libosmium 2.23.1) and the locked Rust dependencies. Keep the extract, working
-space and index outside Git. Both destinations must be new directories. For a
-different snapshot, substitute another [Geofabrik
-extract](https://download.geofabrik.de/north-america/us/south-dakota.html);
-a moving `latest` URL does not reproduce the results below.
+Use Python 3.11+ (standard library), osmium-tool on `PATH` (tested with
+1.19.1, libosmium 2.23.1) and Rust with Cargo. Save a sorted snapshot from
+[Geofabrik](https://download.geofabrik.de/north-america/us/south-dakota.html)
+outside Git. From the repository root, give the driver a **local file** and
+a **new directory outside Git**, not a URL or an existing index:
 
 ```sh
-pbf="$HOME/code/geofabrik/south-dakota-251010.osm.pbf"
-out="$HOME/code/keep/projects/riffle/corpus/south-dakota-251010"
-cargo build --locked --release --bin named-places --bin merge
+pbf="$HOME/Downloads/south-dakota-latest.osm.pbf"
+out="$HOME/riffle-sd"
+python3 scripts/quickstart.py "$pbf" "$out"
+```
+
+The [current South Dakota download](https://download.geofabrik.de/north-america/us/south-dakota-latest.osm.pbf)
+is a moving snapshot. It reproduces the procedure, **not** the answer key.
+Geofabrik no longer serves the dated `south-dakota-251010.osm.pbf` URL.
+To reproduce the [historical results](#replay-and-provenance), use a retained
+copy with the recorded SHA-256. The digest, not the filename, selects those
+checks. For another extract the driver checks the ledger, populated point,
+line and polygon classes, and consistent counts and hits. South Dakota
+searches may legitimately return nothing.
+
+The driver builds locked release binaries, converts the PBF, ingests bounded
+segments and merges them to one. It compares the complete search replies
+from fresh readers before and after merging, then prints three commands for
+the finished index. Only `$out/complete.json` marks success. It records the
+dataset, document and segment counts, choice of checks and stage timings.
+The commands and outputs are in `$out/*.log`, including `before.log` and
+`after.log`.
+
+### Space and retention
+
+Approximate sizes for the historical extract, **not** peak space requirements:
+
+| Artifact | Size | What to keep |
+| --- | ---: | --- |
+| Original `.osm.pbf` | 41 MiB | Raw OSM nodes, way references and relations. Keep it to reproduce conversion or change shape policy. |
+| `corpus/` | 473 MiB | Flattened GeoJSON Text Sequence, manifest and ledgers. Keep it to rebuild without converting; the manifest records the PBF header and digests. |
+| `index/` | 680 MiB | Compacted Tantivy/S2 index. Keep the **whole directory**, including the ingest receipt, to search. |
+
+Allow several GiB extra for the temporary SQLite join, overlapping segments
+during merging and Rust builds. Search does not need the PBF or corpus once
+the build succeeds. Keep the small manifests, ledgers, logs and summary for
+provenance. Discard the feature stream only if you can reconvert or no longer
+need to rebuild. A new download cannot replace a discarded snapshot.
+
+### If a stage fails
+
+Inspect the last log printed by the driver and, for export errors,
+`corpus/osmium.log`. Existing destinations are never reused. The driver prints
+a command for a fresh directory; if conversion finished it can verify and
+copy the existing corpus rather than convert again:
+
+```sh
+python3 scripts/quickstart.py "$pbf" "${out}-retry" --from-corpus "$out/corpus"
+```
+
+If the corpus is incomplete or corrupt, omit `--from-corpus`. Never append to
+a partial index. A completed ingest is not proof that merging and the
+reopened checks succeeded.
+
+## Manual build
+
+To run individual stages instead of the driver, use the same `pbf` and a fresh
+`out`. To recover manually from a completed conversion, skip the converter
+and supply a new index directory to `build`.
+
+```sh
+cargo build --locked --release --bin named-places --bin merge --target-dir target
 python3 scripts/geofabrik.py "$pbf" "$out/corpus"
 target/release/named-places build --input "$out/corpus" --dir "$out/index" \
     --batch-size 50000 --batch-bytes 33554432
@@ -41,7 +98,7 @@ places --query 'shape:polygon AND tags.leisure:park AND
     label:$fuzzy("Riversdie Park") AND
     geometry:$within(200ft, $query(
         shape:line AND tags.waterway:river AND label:$fuzzy("Jmaes River")
-    ))' --max-candidates 45 --limit 1
+    ))'
 
 places --query 'shape:point AND tags.place:town AND geometry:$within(1km, $query(shape:line AND tags.highway:motorway AND route_ref:"I 90"))'
 
@@ -51,6 +108,8 @@ places --query 'tags.place:town AND label:$fuzzy("Pine Rigde") AND geometry:$int
 target/release/merge --dir "$out/index" --target 1 --segments 4 --threads 1
 # Repeat the searches above, comparing complete hits, not internal addresses.
 ```
+
+On the historical South Dakota snapshot:
 
 * The first two searches return `osm:w570064954` (area `a1140129908`) once,
   with river witnesses `w324923313` and `w219666055`. Change 200ft to 80ft:
@@ -147,6 +206,8 @@ any scope fails the whole search, never just that Boolean branch.
 One stored alias under one analyzer (canonical or ASCII-folded) must
 witness all query tokens. A candidate need not pass verification.
 
+The following counts are for the historical snapshot only:
+
 * The doubly misspelled query above needs 45 inner candidates even though
   only two river ways witness the park. Bound 44 fails. With an exact
   river name, bound 1 suffices for the joined outer park.
@@ -187,9 +248,10 @@ errors reported by Osmium alone are **not** an omission count. The build
 above produced 26 segments, compacted to 7, 2, then 1.
 
 ```sh
+python3 -B tests/quickstart.py  # no download, tools or statewide build
 python3 -B tests/geofabrik.py
 cargo test --locked --test named_places
-# Optional; makes a disposable copy beside the index.
+# Optional; historical digest only. Makes a disposable copy beside the index.
 RIFFLE_SD_INDEX="$out/index" cargo test --locked --release --test named_places \
     statewide -- --ignored
 ```
