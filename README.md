@@ -17,9 +17,13 @@ python3 scripts/quickstart.py "$HOME/Downloads/south-dakota-latest.osm.pbf" "$HO
 
 This builds the release binaries, converts the snapshot, indexes it in bounded
 batches and checks searches before and after compaction. Copy the printed
-search commands to explore the result. The download changes over time; only
-the retained 2025 snapshot has a fixed answer key. See [named places:
-quickstart, disk use and recovery](docs/named-places.md#quickstart).
+search commands to explore the result. The download changes over time; the
+South Dakota answer key applies only to the retained 2025 snapshot. See
+[named places: quickstart, disk use and recovery](docs/named-places.md#quickstart).
+
+In a separate [United States build](docs/named-places.md#united-states-result)
+with 191,930,881 documents, merging 3,900 segments into one preserved all
+twelve search replies byte for byte.
 
 ## Repeated rows
 

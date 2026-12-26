@@ -25,11 +25,11 @@ is a moving snapshot. It reproduces the procedure, **not** the answer key.
 Geofabrik no longer serves the dated `south-dakota-251010.osm.pbf` URL.
 To reproduce the [historical results](#replay-and-provenance), use a retained
 copy with the recorded SHA-256. The digest, not the filename, selects those
-checks. The historical Michigan extract also has a
-[fixed profile](#resume-a-merge). For other extracts the driver checks the
-ledger, populated point, line and polygon classes, an indexed source-line
-probe and consistent counts and hits. South Dakota searches may legitimately
-return nothing.
+checks. The historical [Michigan](#resume-a-merge) and [United
+States](#united-states-result) extracts also have fixed profiles. For other
+extracts the driver checks the ledger, populated point, line and polygon
+classes, an indexed source-line probe and consistent counts and hits.
+South Dakota searches may legitimately return nothing.
 
 The driver builds locked release binaries, converts the PBF, ingests bounded
 segments and merges them to one. It compares the complete search replies
@@ -221,6 +221,35 @@ places --query "$grand" --max-candidates 102  # expected refusal: 103 inner cand
 The first returns Detroit (`osm:n18994998`), the second ten towns and the
 third three parks (`osm:w32728596`, `osm:w493609623`, `osm:w53332627`).
 
+## United States result
+
+Riffle indexed 191,930,881 documents in 3,900 segments. Six merge rounds
+left one segment and a larger index (about 170 GiB). All twelve replies
+from the [US profile](../src/merge/profile.rs) matched byte for byte
+before and after merging. Two examples:
+
+* `shape:point AND tags.place:city AND label:$fuzzy("San Fransisco")` with
+  `--max-candidates 2` returned San Francisco (`osm:n26819236`) followed by
+  South San Francisco (`osm:n150938939`). With `--max-candidates 1`,
+  Riffle refused the search rather than returning just the first city.
+* Which `place=town` points lie within 1 km of an I-75 motorway line?
+  The US run repeated the Michigan query above, adding a geodesic fence
+  to **both** the town points and the motorway lines inside `$query`:
+  `geometry:$intersects(-90.5 41.5, -82 41.5, -82 48.5, -90.5 48.5)`.
+  It returned the same ten town IDs. The fence is not a state boundary,
+  and ten is not a national count.
+
+This is a historical result, not a second quickstart. The pinned snapshot
+`us-251112.osm.pbf` (2025-11-12T21:21:02Z, SHA-256
+`e87f626315abd5218113af495838480aeb74af03566c3d6969036506858686e8`)
+was unavailable for download as of December 26, 2026. Geofabrik's US
+extract changes over time; a new digest selects the generic profile,
+not this answer key.
+
+The quickstart's 32 MiB batch limit also caps each record. The largest
+converted record was 49,755,776 bytes, so the successful [manual
+build](#manual-build) used 64 MiB (`--batch-size 50000 --batch-bytes 67108864`).
+
 ## What the converter does
 
 `osm-shape-v1` accepts one positive, unique node/way/relation ID in sorted
@@ -304,7 +333,7 @@ any scope fails the whole search, never just that Boolean branch.
 One stored alias under one analyzer (canonical or ASCII-folded) must
 witness all query tokens. A candidate need not pass verification.
 
-The following counts are for the historical snapshot only:
+The following counts are for the historical South Dakota snapshot only:
 
 * The doubly misspelled query above needs 45 inner candidates even though
   only two river ways witness the park. Bound 44 fails. With an exact
@@ -337,7 +366,7 @@ populations or their candidate counts.
 
 ## Replay and provenance
 
-The 2025-10-10T20:20:41Z PBF (SHA-256
+The South Dakota PBF dated 2025-10-10T20:20:41Z (SHA-256
 `f108a6f65c5162016e58c10e494f990753a4e53ad00442facbeb86d9df5272e5`)
 produced 1,225,614 documents from 1,227,914 tagged objects. Exceptions:
 2,173 non-area relations, 119 incomplete member ways (including the state
