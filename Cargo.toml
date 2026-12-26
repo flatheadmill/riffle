@@ -83,6 +83,12 @@ path = "tests/predicate_within.rs"
 name = "plane_relations"
 path = "tests/plane_relations.rs"
 
+[features]
+raddle-scale = ["raddle/measure", "dep:libc"]
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dependencies]
 raddle = { path = "crates/raddle" }
 query-grammar = { package = "riffle-query-grammar", path = "query-grammar" }

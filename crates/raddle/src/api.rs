@@ -154,6 +154,22 @@ impl Group {
         if document.get_all(self.schema.field).next().is_some() {
             return Err(invalid("one repeated group value is allowed per parent").into());
         }
+        let (payload, _) = self.encode(rows)?;
+        document.add_custom(self.schema.field, &payload);
+        Ok(())
+    }
+
+    /// Encoded bytes and conservative decoded cost from the actual admission path.
+    #[cfg(feature = "measure")]
+    pub fn admission_bytes(
+        &self,
+        rows: impl IntoIterator<Item = Row>,
+    ) -> tantivy::Result<(usize, u64)> {
+        let (payload, cost) = self.encode(rows)?;
+        Ok((payload.len(), cost))
+    }
+
+    fn encode(&self, rows: impl IntoIterator<Item = Row>) -> tantivy::Result<(Vec<u8>, u64)> {
         let mut admission = Admission::new(&self.schema);
         let mut input: InputRows = Vec::new();
         for row in rows {
@@ -163,8 +179,7 @@ impl Group {
         }
         let payload = serde_json::to_vec(&input).map_err(|error| invalid(error.to_string()))?;
         crate::input::encoded(&payload)?;
-        document.add_custom(self.schema.field, &payload);
-        Ok(())
+        Ok((payload, admission.cost))
     }
 }
 
@@ -208,10 +223,21 @@ pub struct RowMatches<'r, 's> {
     inner: reader::Matches<'r, 's>,
 }
 
+#[cfg(feature = "measure")]
+static OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl<'s> GroupReader<'s> {
+    /// Process-wide attempts to open a group, including opens inside scorers.
+    #[cfg(feature = "measure")]
+    pub fn open_count() -> u64 {
+        OPENS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Validates all five files against this segment's schema, identity and structural counts.
     /// No writer registration is needed for decoding. The supplied snapshot is never reopened.
     pub fn open(segment: &'s SegmentReader) -> tantivy::Result<Self> {
+        #[cfg(feature = "measure")]
+        OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             inner: reader::Reader::open(segment)?,
         })

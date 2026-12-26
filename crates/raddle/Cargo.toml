@@ -8,6 +8,7 @@ description = "Parent-owned repeated rows for Tantivy segment plugins"
 [features]
 default = ["mmap"]
 mmap = ["tantivy/mmap"]
+measure = []
 
 [dependencies]
 tantivy = { workspace = true }

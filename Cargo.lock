@@ -979,6 +979,7 @@ name = "riffle"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "raddle",
  "riffle-query-grammar",
  "serde",

@@ -1,0 +1,339 @@
+//! Separate phase processes. Evidence is published only after the checks pass.
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Instant;
+
+use raddle::{Group, GroupReader};
+use riffle::composition::validate;
+use riffle::query::QueryParser;
+use serde_json::{json, Value};
+use tantivy::collector::{Count, DocSetCollector};
+use tantivy::schema::Value as _;
+use tantivy::{Index, Searcher, TantivyDocument};
+
+use super::{
+    ns, open, plugins, population, profile, source, support, writer, Fields, Ids, Receipt, Result,
+};
+
+const SAME: &str = "tags:$exists(key:amenity AND value:school)";
+const SEPARATE: &str = "tags:$exists(key:amenity) AND tags:$exists(value:school)";
+const MIXED: &str = r#"tags:$exists(key:leisure AND value:park) AND label:$fuzzy("Riversdie Park") AND geometry:$within(200ft, $query(label:$fuzzy("Jmaes River")))"#;
+const REPEATS: usize = 3;
+const CAP: usize = 10_000;
+
+#[derive(Default)]
+pub(super) struct Usage {
+    user_us: u64,
+    sys_us: u64,
+    peak_bytes: u64,
+}
+
+#[cfg(unix)]
+pub(super) fn usage() -> Result<Usage> {
+    let mut raw = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the pointed-to rusage on success only.
+    let r = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, raw.as_mut_ptr()) != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        raw.assume_init()
+    };
+    let micros = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+    Ok(Usage {
+        user_us: micros(r.ru_utime),
+        sys_us: micros(r.ru_stime),
+        peak_bytes: r.ru_maxrss as u64 * if cfg!(target_os = "macos") { 1 } else { 1024 },
+    })
+}
+
+#[cfg(not(unix))]
+pub(super) fn usage() -> Result<Usage> {
+    Ok(Usage::default())
+}
+
+pub(super) fn process() -> Result<Value> {
+    let u = usage()?;
+    Ok(if cfg!(unix) {
+        json!({"user_us":u.user_us,"sys_us":u.sys_us,"peak_rss_bytes":u.peak_bytes})
+    } else {
+        Value::Null
+    })
+}
+
+fn inventory(dir: &Path, index: &Index) -> Result<Value> {
+    let mut components: BTreeMap<String, u64> = BTreeMap::new();
+    let mut total = 0;
+    let mut files = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let bytes = entry.metadata()?.len();
+        total += bytes;
+        if let Some(ext) = entry.path().extension().and_then(|ext| ext.to_str()) {
+            if !matches!(ext, "json" | "lock") {
+                *components.entry(ext.to_owned()).or_default() += bytes;
+                files += 1;
+            }
+        }
+    }
+    Ok(
+        json!({"meta_sha256":support::file_sha256(&dir.join("meta.json"))?,
+        "segments":population(index)?,"index_bytes":total,"component_files":files,
+        "component_bytes":components}),
+    )
+}
+
+// Time only reader construction, then operate on the already-open reader.
+// Do not retain any reader across a later end-to-end query or merge.
+fn groups(searcher: &Searcher, receipt: &Receipt) -> Result<Value> {
+    let group = Group::from_schema(searcher.schema())?;
+    let key = group.indexed_string_field("key")?;
+    let value = group.indexed_string_field("value")?;
+    let (mut open_ns, mut algebra_ns, mut total, mut same) = (0u64, 0u64, 0u64, 0usize);
+    let mut segments = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for segment in searcher.segment_readers() {
+        let start = Instant::now();
+        let reader = GroupReader::open(segment)?;
+        let elapsed = ns(start);
+        let start = Instant::now();
+        let keys = reader.equal(key, "amenity")?;
+        let values = reader.equal(value, "school")?;
+        let matches = reader.project(&keys.intersect(&values)?)?;
+        let lookup = ns(start);
+        let id = segment.segment_id().uuid_string();
+        let rows = u64::from(reader.num_rows());
+        segments.insert(
+            id.clone(),
+            json!({"parents":segment.num_docs(),"rows":rows,
+            "open_ns":elapsed,"algebra_ns":lookup,"school":matches.len()}),
+        );
+        counts.insert(id, rows);
+        total += rows;
+        open_ns += elapsed;
+        algebra_ns += lookup;
+        same += matches.len();
+    }
+    if total != receipt.source.rows || same != receipt.source.same.len() {
+        return Err("structural rows or typed same-row population disagree with scan".into());
+    }
+    if segments.len() > 1 {
+        for (batch, parts) in receipt.source.batches.iter().zip(&receipt.segments) {
+            if parts.keys().map(|id| counts[id]).sum::<u64>() != batch.rows {
+                return Err("batch row count mismatch".into());
+            }
+        }
+    }
+    Ok(json!({"open_ns":open_ns,"algebra_ns":algebra_ns,"rows":total,"segments":segments}))
+}
+
+fn queries(
+    searcher: &Searcher,
+    fields: Fields,
+    source: &source::Source,
+    repeats: usize,
+) -> Result<Value> {
+    let mut parser = QueryParser::for_index(searcher.index(), vec![fields.names.canonical]);
+    parser.register_fuzzy(fields.names, CAP)?;
+    let excluded = &source.separate - &source.same;
+    let exclusion = format!("{SEPARATE} AND -{SAME}");
+    let parks = Ids::from([source::PARK.to_owned()]);
+    let mut results = BTreeMap::new();
+    for (name, text, expected) in [
+        ("same", SAME, &source.same),
+        ("separate", SEPARATE, &source.separate),
+        ("exclusion", exclusion.as_str(), &excluded),
+        ("mixed", MIXED, &parks),
+    ] {
+        let query = parser.parse_query(text)?;
+        // This untimed pass primes the query and compares the full ID set.
+        let mut ids = Ids::new();
+        for hit in searcher.search(&*query, &DocSetCollector)? {
+            let doc: TantivyDocument = searcher.doc(hit)?;
+            let id = doc
+                .get_first(fields.names.identity)
+                .and_then(|v| v.as_str())
+                .ok_or("missing source ID")?;
+            if !ids.insert(id.to_owned()) {
+                return Err("duplicate source ID".into());
+            }
+            if name == "mixed"
+                && doc
+                    .get_first(fields.stored_geometry)
+                    .and_then(|v| v.as_bytes())
+                    != Some(source.park_geometry.as_bytes())
+            {
+                return Err(format!("wrong mixed geometry for {id}").into());
+            }
+        }
+        if &ids != expected {
+            return Err(format!(
+                "{name}: unexpected IDs {:?}, missing {:?}",
+                &ids - expected,
+                expected - &ids
+            )
+            .into());
+        }
+        let mut samples = vec![];
+        for _ in 0..repeats {
+            let before = usage()?;
+            let opens = GroupReader::open_count();
+            let start = Instant::now();
+            let count = searcher.search(&*query, &Count)?;
+            let elapsed = ns(start);
+            let opens = GroupReader::open_count() - opens;
+            let after = usage()?;
+            if count != expected.len() {
+                return Err("warm query changed count".into());
+            }
+            samples.push(
+                json!({"search_ns":elapsed,"opens":opens,"user_us":after.user_us-before.user_us,
+                "sys_us":after.sys_us-before.sys_us}),
+            );
+        }
+        eprintln!("{name} {} hits, {}", ids.len(), json!(samples));
+        results.insert(
+            name,
+            json!({"query":text,"count":ids.len(),"ids":ids,"samples":samples}),
+        );
+    }
+    Ok(json!(results))
+}
+
+fn load(root: &Path, file: &str) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(root.join(file))?)?)
+}
+
+fn check_previous(root: &Path, file: &str, previous: &str) -> Result<Value> {
+    let record = load(root, file)?;
+    if record["previous_sha256"] != support::file_sha256(&root.join(previous))? {
+        return Err(format!("{file} does not match {previous}").into());
+    }
+    Ok(record)
+}
+
+fn publish(root: &Path, file: &str, previous: &str, mut record: Value) -> Result<()> {
+    record["previous_sha256"] = json!(support::file_sha256(&root.join(previous))?);
+    record["process"] = process()?;
+    println!("{}", json!({"evidence":file,"process":record["process"]}));
+    support::write_json(&root.join(file), &record)
+}
+
+pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()> {
+    let dir = root.join("index");
+    let (name, previous) = if after {
+        ("after.json", "merge.json")
+    } else {
+        ("before.json", "receipt.json")
+    };
+    // Prime all files, then time full closed-directory validation and a
+    // separate checksum pass on the proven active/managed intersection.
+    validate(&dir, plugins(after))?;
+    let start = Instant::now();
+    validate(&dir, plugins(!after))?;
+    let validation_ns = ns(start);
+    let start = Instant::now();
+    let index = open(&dir, receipt, !after, after)?;
+    let searcher = index.reader()?.searcher();
+    let open_ns = ns(start);
+    let files = inventory(&dir, &index)?;
+    if after && files != check_previous(root, "merge.json", "before.json")?["after"] {
+        return Err("compacted inventory mismatch".into());
+    }
+    let start = Instant::now();
+    if !index.validate_checksum()?.is_empty() {
+        return Err("failed checksum pass".into());
+    }
+    let checksum_ns = ns(start);
+    groups(&searcher, receipt)?;
+    let samples = (0..REPEATS)
+        .map(|_| groups(&searcher, receipt))
+        .collect::<Result<Vec<_>>>()?;
+    let queries = queries(&searcher, profile()?.1, &receipt.source, REPEATS)?;
+    publish(
+        root,
+        name,
+        previous,
+        json!({"raddle_first":!after,"inventory":files,
+        "index_open_ns":open_ns,"validation_ns":validation_ns,"checksum_ns":checksum_ns,
+        "warm_groups":samples,"warm_queries":queries,"max_candidates":CAP}),
+    )
+}
+
+pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
+    let dir = root.join("index");
+    let before = check_previous(root, "before.json", "receipt.json")?;
+    validate(&dir, plugins(true))?;
+    let index = open(&dir, receipt, false, false)?;
+    let mut writer = writer(&index)?;
+    if inventory(&dir, &index)? != before["inventory"] {
+        return Err("stale pre-merge evidence".into());
+    }
+    let mut retired = index.directory().list_managed_files();
+    retired.remove(Path::new("meta.json"));
+    let ids = index.searchable_segment_ids()?;
+    let start = Instant::now();
+    writer.merge(&ids).wait()?;
+    let merge_ns = ns(start);
+    let start = Instant::now();
+    let gc = writer.garbage_collect_files().wait()?;
+    let collect_ns = ns(start);
+    if !gc.failed_to_delete_files.is_empty() {
+        return Err("failed to collect files".into());
+    }
+    // A trailing commit would clear the source binding in the payload.
+    writer.wait_merging_threads()?;
+    drop(index);
+    validate(&dir, plugins(false))?;
+    let merged = open(&dir, receipt, true, true)?;
+    let managed = merged.directory().list_managed_files();
+    if retired
+        .iter()
+        .any(|p| managed.contains(p) || dir.join(p).exists())
+    {
+        return Err("a retired component survived collection".into());
+    }
+    publish(
+        root,
+        "merge.json",
+        "before.json",
+        json!({"merge_ns":merge_ns,"collect_ns":collect_ns,
+        "retired":retired.len(),"explicit_gc_deleted":gc.deleted_files.len(),"gc_failures":0,
+        "after":inventory(&dir,&merged)?}),
+    )
+}
+
+pub(super) fn replay(root: &Path, receipt: &Receipt) -> Result<()> {
+    let dir = root.join("index");
+    validate(&dir, plugins(true))?;
+    let index = open(&dir, receipt, true, true)?;
+    let actual = inventory(&dir, &index)?;
+    let before = check_previous(root, "before.json", "receipt.json")?;
+    let merge = check_previous(root, "merge.json", "before.json")?;
+    let after = check_previous(root, "after.json", "merge.json")?;
+    if actual != after["inventory"]
+        || actual != merge["after"]
+        || before["inventory"]["meta_sha256"] != receipt.meta_sha256
+    {
+        return Err("receipt replay inventory mismatch".into());
+    }
+    let current = queries(
+        &index.reader()?.searcher(),
+        profile()?.1,
+        &receipt.source,
+        0,
+    )?;
+    for (key, result) in current.as_object().ok_or("missing replay queries")? {
+        for phase in [&before, &after] {
+            let saved = &phase["warm_queries"][key];
+            if saved["query"] != result["query"] || saved["ids"] != result["ids"] {
+                return Err("receipt replay query mismatch".into());
+            }
+        }
+    }
+    println!(
+        "{}",
+        json!({"verified":true,"after_sha256":support::file_sha256(&root.join("after.json"))?})
+    );
+    Ok(())
+}

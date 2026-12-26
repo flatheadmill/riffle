@@ -20,7 +20,7 @@ pub const MAX_DECODED_PARENT_BYTES: usize = 512 * 1024;
 
 pub(super) struct Admission<'a> {
     schema: &'a GroupSchema,
-    cost: u64,
+    pub(super) cost: u64,
     rows: u64,
 }
 
