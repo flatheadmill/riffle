@@ -61,16 +61,17 @@ Every component must be a regular file with a compatible footer and a valid
 checksum. That is not a format check. In addition to segment and store
 readers, Riffle opens spatial cells with document IDs, edges, and Raddle
 groups on the applicable segments. A Raddle file copied under another
-segment's UUID passes its checksum but fails the group open. There is no
+segment's UUID passes its checksum but fails registered reader construction. There is no
 generic parser for other application plugins.
 
-**Quiesce readers before retiring segments.** In the pinned fork a bare
-`Searcher` holds built-in mappings but does not protect lazy plugin opens by
-filename. Merge runs collection before `merge().wait()` returns. A fresh
-`$exists` on an old searcher can then fail with `FileDoesNotExist` for
-`.rpar`, and a spatial query for `.cells`. Another reader holding a mapping
-can mask this through the directory's weak mmap cache. Postponing explicit
-GC alone is not sufficient.
+**Quiesce readers before retiring segments with legacy plugins.** Merge
+runs collection before `merge().wait()` returns. Registered Raddle now
+captures all five files during reader construction. Even a previously
+unqueried Searcher retains its row answers after those files disappear.
+Spatial still opens files by name: the same Searcher can fail with
+`FileDoesNotExist` on `.cells`. Another reader holding a mapping can mask
+this through the directory's weak mmap cache. Postponing explicit GC alone
+is not sufficient.
 
 ## Cross-candidate replay
 
@@ -98,6 +99,7 @@ IDs and stored geometry, not segment ordinals or document addresses.
 
 The printed validation time includes a standalone full pass. The separate
 per-segment samples time just one additional `GroupReader::open` each, not
-query execution. Each row scorer opens its own reader. Four parents cannot
+query execution or bundle validation. Each row scorer borrows the retained
+structure with its own snapshot and row domain. Four parents cannot
 establish statewide validation cost, repeated query cost, memory or merge
 throughput.

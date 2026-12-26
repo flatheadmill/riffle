@@ -114,7 +114,8 @@ fn inventory(path: &Path, index: &Index, files: &BTreeSet<PathBuf>) -> Result<()
 
 fn validate_readers(index: &Index, meta: &IndexMeta) -> Result<()> {
     // A Raddle declaration has already validated its schema in the factory.
-    // SegmentReader itself only opens built-ins, not these lazy bundles.
+    // A registered Raddle reader already validated its retained files. Resolve
+    // the typed state here too; the spatial readers below still open by name.
     let rows = Group::from_schema(&meta.schema).is_ok();
     for segment in &meta.segments {
         let reader = SegmentReader::open(&index.segment(segment.clone()))?;

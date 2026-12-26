@@ -8,10 +8,9 @@ use tantivy::TantivyError;
 
 use super::*;
 
-// Pinned-fork regression, not an application contract. Searcher holds built-in
-// mappings, not the inventory that protects later by-name plugin opens.
+// The same snapshot retains Raddle but still opens spatial files by name.
 #[test]
-fn bare_searcher_loses_lazy_files_at_merge() -> Result<()> {
+fn unqueried_searcher_keeps_only_opted_in_components_after_merge() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path().join("direct");
     compose(
@@ -25,24 +24,41 @@ fn bare_searcher_loses_lazy_files_at_merge() -> Result<()> {
     let index = open_index_with_plugins(&dir, combined(false))?;
     fuzzy::register_tokenizers(&index);
     let old = index.reader()?.searcher();
-    answers(&old, false)?;
+    let retired = components(&dir);
     let mut writer = writer(&index)?;
     writer.merge(&index.searchable_segment_ids()?).wait()?;
     // Deliberately no explicit collection: merge does it before returning.
     writer.wait_merging_threads()?;
+    for path in retired.keys() {
+        assert!(!dir.join(path).exists());
+    }
     assert_eq!(hits(&old, "*", 2)?.len(), 4);
-    // No other group or spatial reader is alive to keep the directory's
-    // weak mmap cache warm. Each fresh query must reopen a retired path.
-    for (query, extension) in [(PARK, "rpar"), (CROSS_QUERY, "cells")] {
-        match hits(&old, query, 2).unwrap_err() {
-            TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(path)) => {
-                assert_eq!(path.extension().unwrap(), extension);
-                assert!(!path.exists());
-            }
-            other => panic!("unexpected old snapshot error: {other:?}"),
+    let parks = hits(&old, PARK, 2)?;
+    assert_eq!(parks.len(), PARKS.len());
+    assert!(PARKS.iter().all(|id| parks.contains_key(*id)));
+    let plugin = index
+        .custom_plugins()
+        .iter()
+        .find(|p| p.extensions().contains(&"rpar"))
+        .unwrap();
+    for segment in old.segment_readers() {
+        assert_eq!(plugin.space_usage(segment)?.len(), 5);
+        for ext in plugin.extensions() {
+            let file =
+                segment.open_read(tantivy::index::SegmentComponent::Custom((*ext).to_owned()))?;
+            assert!(!file.read_bytes()?.is_empty());
         }
     }
-    answers(&index.reader()?.searcher(), false)
+    match hits(&old, CROSS_QUERY, 2).unwrap_err() {
+        TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(path)) => {
+            assert_eq!(path.extension().unwrap(), "cells");
+            assert!(!path.exists());
+        }
+        other => panic!("unexpected old snapshot error: {other:?}"),
+    }
+    let fresh = index.reader()?.searcher();
+    assert_eq!(fresh.segment_readers().len(), 1);
+    answers(&fresh, false)
 }
 
 fn rejected(
@@ -227,12 +243,19 @@ fn missing_unmanaged_damaged_and_unexpected_are_distinct() -> Result<()> {
     }
     rejected(&sources, &target, &schema()?, &settings(), "damaged=[\"");
 
-    // Intact footer, wrong UUID. Neither file CRC nor SegmentReader::open
-    // checks this Raddle header.
+    // Intact footer, wrong UUID. The unregistered host still opens built-ins;
+    // registered Raddle must reject the segment before publishing a reader.
     fs::copy(file(rivers, "rpar"), file(parks, "rpar"))?;
     let index = Index::open_in_dir(parks)?;
     assert!(index.validate_checksum()?.is_empty());
     index.reader()?;
+    let registered = open_index_with_plugins(parks, combined(true))?;
+    let error = registered
+        .reader()
+        .err()
+        .expect("wrong Raddle identity")
+        .to_string();
+    assert!(error.contains("segment identity mismatch"), "{error}");
     let error = validate(parks, combined(true)).unwrap_err().to_string();
     assert!(error.contains("segment identity mismatch"), "{error}");
     rejected(

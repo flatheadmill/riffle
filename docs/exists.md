@@ -146,9 +146,10 @@ digest and selects the 1,339 with **any** property equal to `school`.
 Before synthetic controls and deletion, 830 satisfy the same-row predicate;
 839 satisfy the separate scopes. The tests emit the exact initial oracle
 and per-stage counts. `open_ns` is one separate timed `GroupReader::open`
-per segment, validating all five v0 files and their relationships. Structural
-row counts include deleted parents until merge. These are observations, not
-estimates of query latency; the query opens its own readers.
+per segment. This now borrows the structure validated when the registered
+segment reader was constructed. Structural row counts include deleted parents
+until merge. Each scorer applies the supplied reader's alive snapshot, never
+a cached set of parents.
 
 ## v0 boundary
 
