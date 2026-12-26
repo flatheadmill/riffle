@@ -247,6 +247,48 @@ fn public_lifecycle_preserves_tuples_snapshots_and_merge_order() -> tantivy::Res
 }
 
 #[test]
+fn unindexed_strings_are_writable_but_not_searchable() -> tantivy::Result<()> {
+    let mut builder = Schema::builder();
+    builder.add_u64_field("id", INDEXED);
+    let field = Group::add_to_schema(
+        &mut builder,
+        "observations",
+        [
+            Child::u64(3, "year"),
+            Child::string(9, "crop", true),
+            Child::string(10, "note", false),
+        ],
+    )?;
+    let schema = builder.build();
+    let group = Group::from_schema(&schema)?;
+    assert_eq!(group.field(), field);
+    for name in ["missing", "year", "note"] {
+        assert!(group.indexed_string_field(name).is_err());
+    }
+    let crop = group.indexed_string_field("crop")?;
+    let note = group.string_field("note")?;
+    let mut row = group.row();
+    row.set_str(crop, "red")?;
+    row.set_str(note, "for ingestion only")?;
+    let mut doc = TantivyDocument::new();
+    group.attach(&mut doc, [row])?;
+
+    let plugin = RaddlePlugin::new(&schema)?;
+    let index = Index::builder()
+        .schema(schema)
+        .register_plugin(Arc::new(plugin))
+        .create_in_ram()?;
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+    writer.add_document(doc)?;
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+    let reader = GroupReader::open(searcher.segment_reader(0))?;
+    assert_eq!(reader.project(&reader.equal(crop, "red")?)?, [0]);
+    assert!(reader.equal(note, "for ingestion only").is_err());
+    Ok(())
+}
+
+#[test]
 fn typed_admission_is_atomic_and_schema_bound() -> tantivy::Result<()> {
     let schema = schema()?;
     let group = Group::from_schema(&schema)?;

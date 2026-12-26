@@ -89,6 +89,11 @@ impl Group {
         })
     }
 
+    /// The Tantivy field holding this group in the schema it was resolved from.
+    pub fn field(&self) -> Field {
+        self.schema.field
+    }
+
     /// Resolves an unsigned child by name.
     pub fn u64_field(&self, name: &str) -> tantivy::Result<U64Field> {
         let child = self.child(name, Kind::U64)?;
@@ -98,13 +103,25 @@ impl Group {
         })
     }
 
-    /// Resolves a string child by name.
+    /// Resolves a string child for ingestion, whether indexed or not.
     pub fn string_field(&self, name: &str) -> tantivy::Result<StringField> {
+        Ok(self.string_handle(self.child(name, Kind::Str)?))
+    }
+
+    /// Resolves a string child for exact equality without opening a segment.
+    pub fn indexed_string_field(&self, name: &str) -> tantivy::Result<StringField> {
         let child = self.child(name, Kind::Str)?;
-        Ok(StringField {
+        if !child.indexed {
+            return Err(invalid("string child is not indexed").into());
+        }
+        Ok(self.string_handle(child))
+    }
+
+    fn string_handle(&self, child: &SchemaChild) -> StringField {
+        StringField {
             id: child.id,
             digest: self.schema.digest,
-        })
+        }
     }
 
     fn child(&self, name: &str, kind: Kind) -> tantivy::Result<&SchemaChild> {

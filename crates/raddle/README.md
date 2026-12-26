@@ -18,8 +18,9 @@ Group::add_to_schema(&mut builder, "observations", [
 ])?;
 let schema = builder.build();
 let group = Group::from_schema(&schema)?;
+assert_eq!(group.field(), schema.get_field("observations")?);
 let year = group.u64_field("year")?;
-let crop = group.string_field("crop")?;
+let crop = group.indexed_string_field("crop")?;
 let plugin = RaddlePlugin::new(&schema)?; // Validate before creating the index.
 let index = Index::builder().schema(schema)
     .register_plugin(Arc::new(plugin)).create_in_ram()?;
@@ -48,6 +49,11 @@ any custom alive restriction. Row matches contain observation IDs, not parent
 DocIds. Intersections and projections reject a different reader instance, even
 when it has the same segment ID. `not_exists` complements projected witnesses in
 the live parent universe, preserving empty-group parents.
+
+Use `Group::field` to check a requested group name against the schema.
+`string_field` accepts unindexed strings for ingestion;
+`indexed_string_field` requires an indexed string for exact equality, even
+before there are segments. `GroupReader::equal` still checks the handle.
 
 Child handles carry the group-schema digest. Missing children, a present zero,
 a present empty string, an empty observation and an empty parent are distinct
