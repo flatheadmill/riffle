@@ -12,6 +12,57 @@ fn declare() -> (Declaration, Field<u64>) {
 }
 
 #[test]
+fn exact_terms_are_searchable_and_deletable_through_the_utf8_byte_limit() {
+    const LIMIT: usize = 65_530;
+    let mut builder = Declaration::builder();
+    builder.labels("key", "alias", "terms", "folded").unwrap();
+    let code = builder.text("code").unwrap();
+    let number = builder.unsigned("number").unwrap();
+    let schema = builder.build().unwrap();
+    let foreign = Declaration::builder().text("code").unwrap();
+
+    for value in ["x".repeat(LIMIT), "é".repeat(LIMIT / 2)] {
+        let root = TempDir::new().unwrap();
+        let mut writer = schema.create_writer(root.path(), MEMORY).unwrap();
+        let over = format!("{value}x");
+        let mut record = schema.record(&value).unwrap();
+        assert_eq!(
+            record.text(&foreign, &over).unwrap_err().kind(),
+            ErrorKind::ForeignField
+        );
+        for error in [
+            schema.record(&over).err().expect("oversized identity"),
+            record.text(&code, &over).unwrap_err(),
+            writer.delete(&over).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+            assert!(error.to_string().contains("65531 UTF-8 bytes"));
+            assert!(error.to_string().contains("65530"));
+        }
+        record.text(&code, "").unwrap();
+        record.text(&code, &value).unwrap();
+        record.unsigned(&number, 7).unwrap();
+        writer.add(record).unwrap();
+        writer.prepare("first").unwrap().publish().unwrap();
+
+        let snapshot = writer.snapshot().unwrap();
+        assert_eq!(snapshot.count(&format!("key:{value}"), 1).unwrap(), 1);
+        assert_eq!(snapshot.count(&format!("code:{value}"), 1).unwrap(), 1);
+        let mut hits = snapshot.exact_unsigned(&number, 7).unwrap();
+        let hit = hits.next().unwrap().unwrap();
+        assert_eq!(hit.identity, value);
+        assert_eq!(hit.texts(&code).unwrap(), ["", value.as_str()]);
+
+        writer.delete(&value).unwrap();
+        writer.prepare("second").unwrap().publish().unwrap();
+        writer.finish().unwrap();
+        let reopened = inspect(root.path()).unwrap();
+        assert_eq!(reopened.payload(), Some("second"));
+        assert_eq!(reopened.snapshot(&schema).unwrap().num_docs(), 0);
+    }
+}
+
+#[test]
 fn records_and_publication_are_bound_to_the_declared_generation() {
     let root = TempDir::new().unwrap();
     let (schema, number) = declare();

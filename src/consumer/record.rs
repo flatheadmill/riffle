@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use tantivy::schema::OwnedValue;
+use tantivy::tokenizer::MAX_TOKEN_LEN;
 use tantivy::TantivyDocument;
 
 use super::{Declaration, Error, ErrorKind, Field, Result};
@@ -16,12 +17,33 @@ pub struct Record<'a> {
     pub(super) document: TantivyDocument,
 }
 
+// Raw text is one token. Tantivy stores longer values but silently drops
+// their postings, which would also make an identity impossible to delete.
+fn check_exact(role: &str, value: &str) -> Result<()> {
+    if value.len() > MAX_TOKEN_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!(
+                "{role} is {} UTF-8 bytes; maximum is {MAX_TOKEN_LEN}",
+                value.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_identity(identity: &str) -> Result<()> {
+    if identity.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidArgument, "empty identity"));
+    }
+    check_exact("identity", identity)
+}
+
 impl Declaration {
     /// Supply the identity exactly once, before any other field.
+    /// It must be nonempty and fit in one exact token (65,530 UTF-8 bytes).
     pub fn record(&self, identity: &str) -> Result<Record<'_>> {
-        if identity.is_empty() {
-            return Err(Error::new(ErrorKind::InvalidArgument, "empty identity"));
-        }
+        check_identity(identity)?;
         let mut document = TantivyDocument::new();
         document.add_text(self.labels.identity, identity);
         Ok(Record {
@@ -32,9 +54,11 @@ impl Declaration {
 }
 
 impl Record<'_> {
+    /// Add one exact value of at most 65,530 UTF-8 bytes, including empty strings.
     pub fn text(&mut self, field: &Field<String>, value: &str) -> Result<()> {
-        self.document
-            .add_text(field.resolve(&self.declaration.owner)?, value);
+        let field = field.resolve(&self.declaration.owner)?;
+        check_exact("text", value)?;
+        self.document.add_text(field, value);
         Ok(())
     }
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tantivy::{Index, Term};
 
+use super::record::check_identity;
 use super::{
     inspect, Declaration, Error, ErrorKind, Generation, Inspection, Maintenance, Prepared, Record,
     Result, Snapshot,
@@ -71,13 +72,12 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Stage an exact identity deletion. Publishing a replacement payload
-    /// remains a separate decision of the caller.
+    /// Stage an exact identity deletion under the same limits as
+    /// [`Declaration::record`]. Publishing a replacement payload remains
+    /// a separate decision of the caller.
     pub fn delete(&mut self, identity: &str) -> Result<()> {
         self.maintenance.check_ready()?;
-        if identity.is_empty() {
-            return Err(Error::new(ErrorKind::InvalidArgument, "empty identity"));
-        }
+        check_identity(identity)?;
         self.maintenance.writer.delete_term(Term::from_field_text(
             self.declaration.labels.identity,
             identity,
