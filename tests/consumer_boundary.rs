@@ -3,8 +3,8 @@ use std::error::Error as _;
 use std::ops::Deref;
 
 use riffle::consumer::{
-    inspect, Declaration, Error, ErrorKind, Field, GeoJson, Hit, Inspection, Limits, Maintenance,
-    Merges, Prepared, Record, Snapshot, Writer,
+    inspect, Child, Declaration, Error, ErrorKind, Field, GeoJson, Group, Hit, Inspection, Limits,
+    Maintenance, Merges, Prepared, Record, Row, Snapshot, Writer,
 };
 use tantivy::schema::Value as _;
 use tempfile::TempDir;
@@ -36,6 +36,12 @@ fn boundary_types_have_no_engine_conversions_or_deref() {
     assert_not_impl!(Writer<'static>: Deref);
     assert_not_impl!(Prepared<'static>: Deref);
     assert_not_impl!(Record<'static>: Deref);
+    assert_not_impl!(Group: Deref);
+    assert_not_impl!(Group: AsRef<raddle::Group>);
+    assert_not_impl!(Child: Into<raddle::StringField>);
+    assert_not_impl!(Child: Deref);
+    assert_not_impl!(Row: Deref);
+    assert_not_impl!(Row: Into<raddle::Row>);
     assert_not_impl!(Snapshot: Deref);
     assert_not_impl!(Inspection: Deref);
     assert_not_impl!(Hit: Deref);

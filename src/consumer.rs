@@ -1,21 +1,26 @@
 //! Checked reads and controlled writes to a declared spatial index with a fuzzy label family.
 //!
 //! Inspect the opaque commit payload before admitting a snapshot. The
-//! declaration fixes the physical field order, analyzers and spatial owner.
+//! declaration fixes the physical field order, analyzers, spatial owner
+//! and optional repeated group of exact strings.
 //! Handles bind both record admission and hit access to that declaration.
 
 mod declaration;
+mod identity;
 mod maintenance;
 mod read;
 mod record;
+mod rows;
 mod write;
 
 use std::fmt;
 
-pub use declaration::{Builder, Declaration, Field, Identity};
+pub use declaration::{Builder, Declaration, Field};
+pub use identity::{inspect, Identity, Inspection};
 pub use maintenance::{Generation, Maintenance, Merges, Prepared, Segment};
-pub use read::{inspect, Hit, Inspection, Limits, Match, Results, Snapshot};
+pub use read::{Hit, Limits, Match, Results, Snapshot};
 pub use record::{GeoJson, Record};
+pub use rows::{Child, Group, Row};
 pub use write::Writer;
 
 /// Engine sources to retain when recording a workspace lockfile's provenance.

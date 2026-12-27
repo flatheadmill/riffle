@@ -6,7 +6,7 @@ use tantivy::index::{SegmentId, SegmentMeta};
 use tantivy::indexer::{NoMergePolicy, PreparedCommit};
 use tantivy::{FutureResult, Index, IndexWriter};
 
-use super::{Error, ErrorKind, Result};
+use super::{inspect, Declaration, Error, ErrorKind, Inspection, Result};
 
 /// Facts from one metadata load under the exclusive writer lock.
 /// No reader or segment metadata handle survives to pin collection.
@@ -64,17 +64,27 @@ impl Maintenance {
             .checked_mul(15_000_000)
             .filter(|&n| n > 0)
             .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "invalid thread count"))?;
-        let index = crate::open_opaque_index(path).map_err(Error::engine)?;
-        Self::lock(index, threads, memory)
+        Self::lock(inspect(path)?.index, threads, memory, None)
     }
 
-    pub(super) fn lock(index: Index, threads: usize, memory: usize) -> Result<Self> {
+    pub(super) fn lock(
+        index: Index,
+        threads: usize,
+        memory: usize,
+        expected: Option<&Declaration>,
+    ) -> Result<Self> {
         let writer = index
             .writer_with_num_threads(threads, memory)
             .map_err(Error::engine)?;
         writer.set_merge_policy(Box::new(NoMergePolicy));
+        // Opening an index does not lock its generation. Recheck the
+        // committed schema, settings and ownership under the writer lock.
+        let locked = Inspection::from_index(index)?;
+        if let Some(declaration) = expected {
+            locked.check(declaration)?;
+        }
         Ok(Self {
-            index,
+            index: locked.index,
             writer,
             blocked: None,
         })
@@ -218,5 +228,36 @@ impl Iterator for Merges<'_> {
                 Some(Err(Error::engine(error)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn locked_recheck_refuses_a_duplicate_claim_introduced_after_open() {
+        let mut b = Declaration::builder();
+        b.labels("key", "label", "terms", "folded").unwrap();
+        b.repeated_strings("names", &["value"]).unwrap();
+        let d = b.build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        d.create_writer(dir.path(), 15_000_000)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let index = inspect(dir.path()).unwrap().index;
+        // The host writer checks set equality only. A duplicate can pass
+        // that check without matching the original ownership contract.
+        let mut meta = index.load_metas().unwrap();
+        meta.persisted_custom_extensions.push("cells".to_owned());
+        let file = dir.path().join("meta.json");
+        let bytes = serde_json::to_vec(&meta).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let err = Maintenance::lock(index, 1, 15_000_000, None).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::IncompatibleSchema);
+        assert_eq!(fs::read(file).unwrap(), bytes);
     }
 }

@@ -2,15 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
-use tantivy::index::IndexMeta;
 use tantivy::schema::{
     is_valid_field_name, Field as Physical, IndexRecordOption, Schema, SchemaBuilder,
     TextFieldIndexing, TextOptions, INDEXED, STORED, STRING,
 };
-use tantivy::{Index, IndexSettings};
 
-use super::{Error, ErrorKind, GeoJson, Result};
+use super::{Error, ErrorKind, GeoJson, Group, Result};
 use crate::fuzzy;
 
 /// A field of type T. Even an identical slot in a second declaration
@@ -39,43 +36,13 @@ pub struct Declaration {
     pub(super) owner: Arc<()>,
     pub(super) schema: Schema,
     pub(super) labels: fuzzy::Fields,
-}
-
-/// Canonical engine facts for an application's own checkpoint format.
-pub struct Identity {
-    pub schema_sha256: String,
-    pub settings: serde_json::Value,
-    pub extensions: Vec<String>,
+    group: Option<Group>,
 }
 
 impl Declaration {
-    pub fn identity(&self) -> Result<Identity> {
-        let storage = |error| Error::new(ErrorKind::Storage, error);
-        let bytes = serde_json::to_vec(&self.schema).map_err(storage)?;
-        Ok(Identity {
-            schema_sha256: format!("{:x}", Sha256::digest(bytes)),
-            settings: serde_json::to_value(IndexSettings::default()).map_err(storage)?,
-            extensions: crate::opaque_spatial_plugin()
-                .extensions()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        })
-    }
-
-    pub(super) fn check(&self, index: &Index, meta: &IndexMeta) -> Result<()> {
-        if index.schema() != self.schema
-            || meta.schema != self.schema
-            || index.settings() != &meta.index_settings
-            || meta.index_settings != IndexSettings::default()
-            || meta.persisted_custom_extensions != crate::opaque_spatial_plugin().extensions()
-        {
-            return Err(Error::new(
-                ErrorKind::IncompatibleSchema,
-                "unexpected index declaration",
-            ));
-        }
-        Ok(())
+    /// The one repeated group, if declared.
+    pub fn group(&self) -> Option<&Group> {
+        self.group.as_ref()
     }
 
     pub fn builder() -> Builder {
@@ -89,6 +56,7 @@ pub struct Builder {
     schema: SchemaBuilder,
     names: BTreeSet<String>,
     labels: Option<fuzzy::Fields>,
+    repeated: bool,
 }
 
 impl Builder {
@@ -151,6 +119,36 @@ impl Builder {
         Ok(self.handle(field))
     }
 
+    /// Declare one group of optional, exact indexed strings. Child IDs start
+    /// at one in the supplied order, which is part of the schema identity.
+    pub fn repeated_strings(&mut self, name: &str, children: &[&str]) -> Result<()> {
+        if self.repeated {
+            return Err(Error::new(
+                ErrorKind::Declaration,
+                "duplicate repeated group",
+            ));
+        }
+        if children.is_empty() || children.iter().any(|s| !is_valid_field_name(s)) {
+            return Err(Error::new(
+                ErrorKind::Declaration,
+                "invalid repeated children",
+            ));
+        }
+        let count = u32::try_from(children.len())
+            .map_err(|_| Error::new(ErrorKind::Declaration, "too many children"))?;
+        let fields = (1..=count)
+            .zip(children)
+            .map(|(id, &child)| raddle::Child::string(id, child, true));
+        self.reserve(&[name])?;
+        // The leaf validates the entire group before changing the schema.
+        if let Err(error) = raddle::Group::add_to_schema(&mut self.schema, name, fields) {
+            self.names.remove(name);
+            return Err(Error::new(ErrorKind::Declaration, error));
+        }
+        self.repeated = true;
+        Ok(())
+    }
+
     /// Declare the identity, stored labels and both postings together.
     /// The canonical field is also the default for unqualified queries.
     pub fn labels(
@@ -185,9 +183,17 @@ impl Builder {
     }
 
     pub fn build(self) -> Result<Declaration> {
+        let schema = self.schema.build();
+        let group = raddle::Group::optional_from_schema(&schema)
+            .map_err(|e| Error::new(ErrorKind::Declaration, e))?
+            .map(|inner| Group {
+                owner: self.owner.clone(),
+                inner,
+            });
         Ok(Declaration {
             owner: self.owner,
-            schema: self.schema.build(),
+            schema,
+            group,
             labels: self
                 .labels
                 .ok_or_else(|| Error::new(ErrorKind::Declaration, "missing label family"))?,

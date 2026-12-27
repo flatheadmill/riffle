@@ -5,8 +5,8 @@ use std::sync::Arc;
 use tantivy::{Index, Term};
 
 use super::{
-    Declaration, Error, ErrorKind, Generation, Inspection, Maintenance, Prepared, Record, Result,
-    Snapshot,
+    inspect, Declaration, Error, ErrorKind, Generation, Inspection, Maintenance, Prepared, Record,
+    Result, Snapshot,
 };
 use crate::fuzzy;
 
@@ -19,21 +19,20 @@ pub struct Writer<'a> {
 impl Declaration {
     /// Create in an existing empty directory.
     pub fn create_writer(&self, path: impl AsRef<Path>, memory: usize) -> Result<Writer<'_>> {
-        let index = crate::create_opaque_index(path, self.schema.clone()).map_err(Error::engine)?;
+        let index = crate::create_index_with_plugins(path, self.schema.clone(), |schema| {
+            self.owners().plugins(schema)
+        })
+        .map_err(Error::engine)?;
         self.lock(index, memory)
     }
 
     pub fn open_writer(&self, path: impl AsRef<Path>, memory: usize) -> Result<Writer<'_>> {
-        let index = crate::open_opaque_index(path).map_err(Error::engine)?;
-        self.lock(index, memory)
+        self.lock(inspect(path)?.index, memory)
     }
 
     fn lock(&self, index: Index, memory: usize) -> Result<Writer<'_>> {
         fuzzy::register_tokenizers(&index);
-        let maintenance = Maintenance::lock(index, 1, memory)?;
-        // Opening an index does not lock its generation. Check only now.
-        let index = &maintenance.index;
-        self.check(index, &index.load_metas().map_err(Error::engine)?)?;
+        let maintenance = Maintenance::lock(index, 1, memory, Some(self))?;
         Ok(Writer {
             declaration: self,
             maintenance,

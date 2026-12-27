@@ -68,6 +68,44 @@ belongs outside the node; parents with
 empty groups or empty rows remain in the live universe. No row OR, row
 negation, ranking, approximation or cutoff is implemented.
 
+## A repeated group in a consumer declaration
+
+For a spatial index with fuzzy labels and one group of exact strings, use
+`riffle::consumer`. The declaration chooses the plugins. Child order is part
+of the schema; resolve the children once from the completed declaration.
+
+```rust
+use riffle::consumer::Declaration;
+
+let mut builder = Declaration::builder();
+builder.labels("id", "label", "terms", "folded")?;
+let geometry = builder.sphere("geometry")?;
+builder.repeated_strings("names", &["language", "value"])?;
+let declaration = builder.build()?;
+let names = declaration.group().unwrap();
+let language = names.child("language")?;
+let value = names.child("value")?;
+
+let mut record = declaration.record("a")?;
+record.geojson(&geometry, br#"{"type":"Point","coordinates":[0,0]}"#)?;
+record.label("Île Verte");
+let mut row = names.row();
+row.text(&language, "fr")?;
+row.text(&value, "Île Verte")?;
+record.rows(vec![row])?;
+```
+
+Attach all rows at once or skip `rows` for an empty group. Omitting a cell
+is different from setting it to `""`. The row does not supply a fuzzy label:
+`record.label` supplies it separately. The query
+`names:$exists(language:fr AND value:"Île Verte")` requires one witness;
+adding a fuzzy predicate tests the parent, not that particular row.
+
+`consumer::inspect` checks the committed schema and extension set before
+attaching plugins. Use `Inspection::select` to choose exactly one known
+declaration together with its handles, then `snapshot` to open readers.
+Inspection does not verify component contents.
+
 ## One plugin declaration per index
 
 An application such as Arpent owns the plugin choice. Use the same
@@ -121,8 +159,9 @@ collection, including spatial intersection, both sides of a spatial join
 and parent exclusion. It verifies that the merged components survive and
 the retired components are gone.
 
-Do not add Raddle to an existing spatial index, or open the combined index
-for maintenance with Riffle's spatial-only helpers or merge CLI.
+Do not add Raddle to an existing spatial index or open a combined index
+with Riffle's spatial-only helpers. The merge CLI uses `consumer::Maintenance`
+to reopen both spatial-only and combined indexes.
 
 ```sh
 cargo test --locked --offline --release --test index_identity --test exists --test exists_tags --test raddle_spatial -- --nocapture

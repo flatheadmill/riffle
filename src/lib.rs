@@ -50,14 +50,19 @@ fn check_plugins(
     }
     if let Some(required) = persisted {
         let required: BTreeSet<_> = required.iter().map(String::as_str).collect();
-        let missing: Vec<_> = required.difference(&declared).copied().collect();
-        if !missing.is_empty() {
-            return Err(TantivyError::MissingPlugin(missing.join(", ")));
-        }
-        let extra: Vec<_> = declared.difference(&required).copied().collect();
-        if !extra.is_empty() {
-            return Err(TantivyError::UnexpectedPlugin(extra.join(", ")));
-        }
+        check_extensions(&declared, &required)?;
+    }
+    Ok(())
+}
+
+fn check_extensions(declared: &BTreeSet<&str>, required: &BTreeSet<&str>) -> tantivy::Result<()> {
+    let missing: Vec<_> = required.difference(declared).copied().collect();
+    if !missing.is_empty() {
+        return Err(TantivyError::MissingPlugin(missing.join(", ")));
+    }
+    let extra: Vec<_> = declared.difference(required).copied().collect();
+    if !extra.is_empty() {
+        return Err(TantivyError::UnexpectedPlugin(extra.join(", ")));
     }
     Ok(())
 }

@@ -1,56 +1,28 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use tantivy::collector::{Count, DocSetCollector};
-use tantivy::index::IndexMeta;
 use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, OwnedValue, Value as _};
-use tantivy::{DocAddress, Index, Searcher, TantivyDocument, Term};
+use tantivy::{DocAddress, Searcher, TantivyDocument, Term};
 
-use super::{Declaration, Error, ErrorKind, Field, GeoJson, Result, Segment};
+use super::{Declaration, Error, ErrorKind, Field, GeoJson, Inspection, Result, Segment};
 use crate::fuzzy;
 use crate::query::{QueryParser, QueryPlan};
 
-/// A plugin-checked open. The payload and segment count are advisory until
-/// the caller admits a snapshot or acquires the maintenance lock.
-pub struct Inspection {
-    index: Index,
-    meta: IndexMeta,
-}
-
-/// Attach the spatial owner and inspect commit metadata without opening a writer.
-pub fn inspect(path: impl AsRef<Path>) -> Result<Inspection> {
-    let index = crate::open_opaque_index(path).map_err(Error::engine)?;
-    Inspection::from_index(index)
-}
-
 impl Inspection {
-    pub(super) fn from_index(index: Index) -> Result<Self> {
-        let meta = index.load_metas().map_err(Error::engine)?;
-        Ok(Self { index, meta })
-    }
-
-    pub fn payload(&self) -> Option<&str> {
-        self.meta.payload.as_deref()
-    }
-
-    pub fn segment_count(&self) -> usize {
-        self.meta.segments.len()
-    }
-
     /// Check the ordered schema, settings and extension declaration before
     /// opening any segment readers. Never pair a checked payload with hits
     /// from another segment generation.
     pub fn snapshot(self, declaration: &Declaration) -> Result<Snapshot> {
-        let Self { index, meta } = self;
-        declaration.check(&index, &meta)?;
+        self.check(declaration)?;
+        let Self { index, meta, .. } = self;
         fuzzy::register_tokenizers(&index);
         let searcher = index.reader().map_err(Error::engine)?.searcher();
         let segments = searcher.generation().segments();
         // A payload-only commit can change admission without changing a
         // single segment. Check it separately from the readers' delete stamps.
-        let current = index.load_metas().map_err(Error::engine)?;
+        let current = Self::from_index(index)?.meta;
         if current.opstamp != meta.opstamp
             || current.payload != meta.payload
             || meta.segments.len() != segments.len()
