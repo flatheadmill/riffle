@@ -157,6 +157,27 @@ fn resume_replays_only_the_committed_prefix_then_recreates_eof_evidence() {
 }
 
 #[test]
+fn resume_preserves_the_offending_extension_in_the_schema_diagnostic() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("index");
+    partial(root.path(), &dir);
+    let path = dir.join("meta.json");
+    let mut meta = read(&path);
+    meta["persisted_custom_extensions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("unknown_owner"));
+    fs::write(&path, meta.to_string()).unwrap();
+    let cause = riffle::consumer::inspect(&dir).err().unwrap();
+    assert!(cause.to_string().contains("unknown_owner"));
+    failure(
+        build(&dir, RESUME),
+        &format!("expected the v2 schema, settings and plugin extensions: {cause}"),
+    );
+    assert_eq!(read(&path), meta);
+}
+
+#[test]
 fn cursor_is_not_transplantable() {
     let root = TempDir::new().unwrap();
     let dir = root.path().join("index");

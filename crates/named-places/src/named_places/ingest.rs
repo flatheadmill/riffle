@@ -341,7 +341,7 @@ pub(super) fn build(
     .map_err(|error| -> Box<dyn std::error::Error> {
         match error.kind() {
             ErrorKind::IncompatibleSchema => {
-                "expected the v2 schema, settings and plugin extensions".into()
+                format!("expected the v2 schema, settings and plugin extensions: {error}").into()
             }
             _ => error.into(),
         }
