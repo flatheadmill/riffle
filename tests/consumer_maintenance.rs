@@ -137,3 +137,60 @@ fn abandoned_merges_preclude_publication_until_reopen() {
     m.finish().unwrap();
     assert_eq!(inspect(dir.path()).unwrap().payload(), Some("original"));
 }
+
+#[test]
+fn a_fully_deleted_group_yields_no_output_and_preserves_the_payload() {
+    let dir = fixture();
+    let index = riffle::open_index(dir.path()).unwrap();
+    let key = index.schema().get_field("key").unwrap();
+    let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    for i in 0..2 {
+        writer.delete_term(tantivy::Term::from_field_text(key, &format!("row-{i}")));
+    }
+    let mut prepared = writer.prepare_commit().unwrap();
+    prepared.set_payload("with deletes");
+    // A normal commit prunes empty segments immediately. Pin the actual
+    // deletion files through that commit, then retain the two empty entries
+    // in this disposable manifest to exercise the no-output merge path.
+    let mut original = index.load_metas().unwrap();
+    let stamp = prepared.opstamp();
+    for segment in &mut original.segments {
+        *segment = segment.clone().with_delete_meta(1, stamp);
+    }
+    prepared.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+    let mut current = index.load_metas().unwrap();
+    assert_eq!(current.segments.len(), 2);
+    original
+        .segments
+        .retain(|s| !current.segments.iter().any(|c| s.id() == c.id()));
+    current.segments.extend(original.segments);
+    std::fs::write(
+        dir.path().join("meta.json"),
+        serde_json::to_vec(&current).unwrap(),
+    )
+    .unwrap();
+    drop(index);
+    let reopened = riffle::open_index(dir.path()).unwrap();
+    let searcher = reopened.reader().unwrap().searcher();
+    assert_eq!(searcher.num_docs(), 2);
+    assert_eq!(searcher.segment_readers().len(), 4);
+    drop(searcher);
+
+    let mut writer = Maintenance::open(dir.path(), 1).unwrap();
+    assert!(writer.damaged_files().unwrap().is_empty());
+    let before = writer.generation().unwrap();
+    assert_eq!(before.segments.len(), 4);
+    let dead = &before.segments[2..];
+    assert!(dead.iter().all(|s| s.live_docs == 0 && s.deleted_docs == 1));
+    let mut results = writer.submit(&[dead]).unwrap();
+    assert_eq!(results.next().unwrap().unwrap(), None);
+    assert!(results.next().is_none());
+    let after = writer.generation().unwrap();
+    assert_eq!(after.segments.len(), 2);
+    assert!(after.segments.iter().all(|s| s.live_docs == 1));
+    assert_eq!(after.payload.as_deref(), Some("with deletes"));
+    writer.finish().unwrap();
+    assert_eq!(inspect(dir.path()).unwrap().payload(), Some("with deletes"));
+}

@@ -64,7 +64,7 @@ impl Maintenance {
             .checked_mul(15_000_000)
             .filter(|&n| n > 0)
             .ok_or_else(|| Error::new(ErrorKind::InvalidArgument, "invalid thread count"))?;
-        let index = crate::open_index(path).map_err(Error::engine)?;
+        let index = crate::open_opaque_index(path).map_err(Error::engine)?;
         Self::lock(index, threads, memory)
     }
 

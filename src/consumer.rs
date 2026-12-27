@@ -173,5 +173,69 @@ impl std::error::Error for Error {}
 /// let w = schema.create_writer(dir.path(), 15_000_000).unwrap();
 /// w.merge(&[]);
 /// ```
+///
+/// Drain the submitted groups before further maintenance.
+/// ```
+/// use riffle::consumer::{Maintenance, Segment};
+/// fn drain(mut m: Maintenance, group: &[Segment]) {
+///     for result in m.submit(&[group]).unwrap() {
+///         result.unwrap();
+///     }
+///     m.collect_garbage().unwrap();
+///     m.prepare("new").unwrap().publish().unwrap();
+///     m.finish().unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail,E0499
+/// use riffle::consumer::{Maintenance, Segment};
+/// fn outstanding(mut m: Maintenance, group: &[Segment]) {
+///     let mut pending = m.submit(&[group]).unwrap();
+///     m.prepare("new").unwrap();
+///     let _ = pending.next();
+/// }
+/// ```
+///
+/// ```compile_fail,E0502
+/// use riffle::consumer::{Maintenance, Segment};
+/// fn outstanding(mut m: Maintenance, group: &[Segment]) {
+///     let mut pending = m.submit(&[group]).unwrap();
+///     m.collect_garbage().unwrap();
+///     let _ = pending.next();
+/// }
+/// ```
+///
+/// ```compile_fail,E0505
+/// use riffle::consumer::{Maintenance, Segment};
+/// fn outstanding(mut m: Maintenance, group: &[Segment]) {
+///     let mut pending = m.submit(&[group]).unwrap();
+///     m.finish().unwrap();
+///     let _ = pending.next();
+/// }
+/// ```
+///
+/// Maintenance has no record writes, plain commit or raw merge handle.
+/// ```compile_fail,E0599
+/// use riffle::consumer::Maintenance;
+/// fn forbidden(mut m: Maintenance, r: riffle::consumer::Record<'_>) { m.add(r); }
+/// ```
+/// ```compile_fail,E0599
+/// use riffle::consumer::Maintenance;
+/// fn forbidden(mut m: Maintenance) { m.delete("a"); }
+/// ```
+/// ```compile_fail,E0599
+/// use riffle::consumer::Maintenance;
+/// fn forbidden(mut m: Maintenance) { m.commit(); }
+/// ```
+/// ```compile_fail,E0599
+/// use riffle::consumer::Maintenance;
+/// fn forbidden(mut m: Maintenance) { m.merge(&[]); }
+/// ```
+///
+/// A public inventory row alone cannot manufacture a merge selection.
+/// ```compile_fail
+/// use riffle::consumer::Segment;
+/// let _ = Segment { id: "fake".into(), max_doc: 1, live_docs: 1, deleted_docs: 0 };
+/// ```
 #[doc(hidden)]
 pub mod boundary_proofs {}
