@@ -452,7 +452,7 @@ fn search(
                 reader
             }
         };
-        let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+        let edges = spatial.edges::<Sphere>()?;
         let mut resolver = EdgeResolver::new(vec![edges]);
         let mut stats = DistanceStats::default();
         let terms_filter = match filter {
@@ -723,7 +723,7 @@ fn export(dir: &Path, out: &Path, ordinals: Option<&Path>) -> Result<()> {
         let edge_reader = segment
             .spatial
             .as_ref()
-            .map(|spatial| EdgeReader::<Sphere>::open(spatial.edges_bytes()))
+            .map(|spatial| spatial.edges::<Sphere>())
             .transpose()?;
         for doc in 0..segment.max_doc {
             if !segment.live.contains(doc) {
@@ -830,7 +830,7 @@ fn reference(
             let edges = segment
                 .spatial
                 .as_ref()
-                .map(|spatial| EdgeReader::<Sphere>::open(spatial.edges_bytes()))
+                .map(|spatial| spatial.edges::<Sphere>())
                 .transpose()?;
             for doc in 0..segment.max_doc {
                 if !segment.live.contains(doc) {

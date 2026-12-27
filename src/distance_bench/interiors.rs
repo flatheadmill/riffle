@@ -261,7 +261,7 @@ pub fn run(dir: &Path, threads: usize, out: &Path) -> Result<()> {
             .ok_or("segment has no spatial data")?;
         let ids = field.doc_ids_bytes();
         let cells = CellIndexReader::open_with_doc_ids(field.cells_bytes(), ids)?;
-        let edges = EdgeReader::<Sphere>::open(field.edges_bytes())?;
+        let edges = field.edges::<Sphere>()?;
         let counts = scan(&cells, &edges, ids, &segment.source_lines, &other, threads)
             .map_err(|err| format!("segment {}: {err}", segment.id))?;
         eprintln!(

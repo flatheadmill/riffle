@@ -171,7 +171,7 @@ pub fn export(dir: &Path, fresh: &Path, out: &Path) -> Result<()> {
         .spatial
         .as_ref()
         .ok_or("segment has no spatial data")?;
-    let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+    let edges = spatial.edges::<Sphere>()?;
     let cells = CellIndexReader::open(spatial.cells_bytes())?;
     let mut members = 0u64;
     for doc in 0..segment.max_doc {

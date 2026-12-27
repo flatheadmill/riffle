@@ -9,7 +9,6 @@ use riffle::open_index;
 use riffle::spatial::SpatialFieldReader;
 use tantivy_spatial::cell_index_reader::CellIndexReader;
 use tantivy_spatial::distance::Distance;
-use tantivy_spatial::edge_reader::EdgeReader;
 use tantivy_spatial::edge_resolver::EdgeResolver;
 use tantivy_spatial::geometry_set::GeometrySet;
 use tantivy_spatial::region_coverer::CovererOptions;
@@ -80,7 +79,7 @@ fn main() -> tantivy::Result<()> {
         let spatial = SpatialFieldReader::open(seg, field)?;
         if let Some(spatial_reader) = spatial {
             let cell_reader = CellIndexReader::open(spatial_reader.cells_bytes())?;
-            let edge_reader = EdgeReader::<Sphere>::open(spatial_reader.edges_bytes())?;
+            let edge_reader = spatial_reader.edges::<Sphere>()?;
             let mut edge_resolver = EdgeResolver::new(vec![edge_reader]);
 
             let bitset = query.search(&cell_reader, None, &mut edge_resolver, seg.max_doc());

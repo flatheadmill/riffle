@@ -256,7 +256,7 @@ fn scan(label: &str, dir: &Path, out: &Path, reference: &Value) -> Result<Value>
             .spatial
             .as_ref()
             .ok_or("edge-presence segment has no spatial data")?;
-        let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+        let edges = spatial.edges::<Sphere>()?;
         let (mut masks, vertices) = inventory(segment, &edges)?;
         let memory = masks.memory();
         let cells = CellIndexReader::open(spatial.cells_bytes())?;

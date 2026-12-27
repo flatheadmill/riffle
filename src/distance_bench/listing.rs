@@ -10,7 +10,6 @@ use tantivy_spatial::cell_index_reader::CellIndexReader;
 use tantivy_spatial::clip_options::ClipOptions;
 use tantivy_spatial::clipped_shape::ClippedShape;
 use tantivy_spatial::clipper::Clipper;
-use tantivy_spatial::edge_reader::EdgeReader;
 use tantivy_spatial::geometry_set::GeometrySet;
 use tantivy_spatial::s2cell_id::S2CellId;
 use tantivy_spatial::s2edge_clipping::{EDGE_CLIP_ERROR_UV_COORD, FACE_CLIP_ERROR_UV_COORD};
@@ -260,7 +259,7 @@ fn parity_preflight(segments: &[Segment], selected: &BTreeSet<u64>, maximum: u64
         let Some(spatial) = &segment.spatial else {
             continue;
         };
-        let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+        let edges = spatial.edges::<Sphere>()?;
         let mut closed = BTreeMap::<u32, (u64, u32, usize, u64, Vec<S2CellId>)>::new();
         for doc in 0..segment.max_doc {
             let line = segment.source_lines[doc as usize];
@@ -361,7 +360,7 @@ pub fn stored(dir: &Path, ordinals: &Path, out: &Path, maximum: Option<u64>) -> 
         let mut wanted = BTreeMap::new();
         let mut complete = HashMap::new();
         if let Some(spatial) = &segment.spatial {
-            let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+            let edges = spatial.edges::<Sphere>()?;
             for doc in 0..segment.max_doc {
                 let line = segment.source_lines[doc as usize];
                 if !selected.contains(&line) {

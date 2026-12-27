@@ -1,16 +1,22 @@
 //! Isolate the process-wide counters from other reader tests.
 #![cfg(feature = "raddle-scale")]
 
+use std::sync::Arc;
+
 use common::{BitSet, OwnedBytes};
 use riffle::query::QueryParser;
 use riffle::spatial::measure::Counts;
+use riffle::spatial::SpatialFieldReader;
 use serde_json::json;
 use tantivy::collector::DocSetCollector;
-use tantivy::directory::RamDirectory;
+use tantivy::directory::{Directory, RamDirectory};
 use tantivy::fastfield::{write_alive_bitset, AliveBitSet};
 use tantivy::indexer::{merge_filtered_segments, NoMergePolicy};
 use tantivy::schema::{Schema, Value, STORED, STRING};
-use tantivy::{Index, IndexWriter, ReloadPolicy, Result, Searcher, TantivyDocument, Term};
+use tantivy::{
+    Index, IndexWriter, PendingPluginReader, PluginMergeContext, PluginReaderContext, PluginWriter,
+    PluginWriterContext, ReloadPolicy, Result, Searcher, SegmentPlugin, TantivyDocument, Term,
+};
 
 const WORLD: &str = "world:$intersects(-1 -1, 1 -1, 1 1, -1 1)";
 const LOCAL: &str = "local:$intersects(-1 -1, 1 -1, 1 1, -1 1)";
@@ -27,6 +33,76 @@ fn check(searcher: &Searcher, text: &str, expected: &[&str]) -> Result<()> {
     ids.sort();
     assert_eq!(ids, expected, "{text}");
     Ok(())
+}
+
+struct WrongOwner(bool);
+
+impl SegmentPlugin for WrongOwner {
+    fn extensions(&self) -> &[&str] {
+        &["cells", "edges", "docids"]
+    }
+
+    fn capture_reader(
+        &self,
+        _: &mut PluginReaderContext<'_>,
+    ) -> Result<Option<PendingPluginReader>> {
+        if self.0 {
+            Ok(Some(Box::new(|| Ok(Arc::new(())))))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn create_writer(&self, _: &PluginWriterContext) -> Result<Box<dyn PluginWriter>> {
+        unreachable!()
+    }
+
+    fn merge(&self, _: PluginMergeContext) -> Result<()> {
+        unreachable!()
+    }
+}
+
+fn wrong_owners_cannot_fall_back(directory: &RamDirectory) -> Result<()> {
+    let before = Counts::now();
+    for (capture, message) in [
+        (false, "missing retained spatial reader"),
+        (true, "Wrong plugin reader type"),
+    ] {
+        let mut index = Index::open(directory.clone())?;
+        index.register_plugin(Arc::new(WrongOwner(capture)));
+        let searcher = index.reader()?.searcher();
+        let field = index.schema().get_field("world")?;
+        let error = SpatialFieldReader::open(searcher.segment_reader(0), field)
+            .err()
+            .expect("incompatible owner");
+        assert!(error.to_string().contains(message), "{error}");
+        for query in [WORLD, JOIN] {
+            let error = check(&searcher, query, &[]).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+    assert_eq!(before.elapsed(), Counts::default());
+    Ok(())
+}
+
+fn failed_reload_of_copy(directory: &RamDirectory, source: &Searcher) -> Result<()> {
+    let copied = RamDirectory::create();
+    directory.persist(&copied)?;
+    let mut index = Index::open(copied.clone())?;
+    index.register_plugin(riffle::spatial_plugin());
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    // Same segment ID and valid CRC, but a cell directory is not an edge layout.
+    let id = source.segment_reader(0).segment_id().uuid_string();
+    let cells = copied.atomic_read(format!("{id}.cells").as_ref())?;
+    copied.atomic_write(format!("{id}.edges").as_ref(), &cells)?;
+    assert!(index.validate_checksum()?.is_empty());
+    let err = reader.reload().unwrap_err();
+    assert!(err.to_string().contains("spatial edge format"), "{err}");
+    check(&reader.searcher(), JOIN, &["drop", "left"])?;
+    check(source, JOIN, &["drop", "left"])
 }
 
 #[test]
@@ -79,15 +155,10 @@ fn spatial_ownership_across_queries_and_merge() -> Result<()> {
     })?;
     check(&old, JOIN, &["drop", "left"])?;
     check(&old, "empty:$intersects(-1 -1, 1 -1, 1 1, -1 1)", &[])?;
-    let queries = before.elapsed();
-    assert!(queries.decodes > 0);
-    assert_eq!(
-        queries,
-        Counts {
-            decodes: queries.decodes,
-            ..Counts::default()
-        }
-    );
+    assert_eq!(before.elapsed(), Counts::default());
+
+    wrong_owners_cannot_fall_back(&directory)?;
+    failed_reload_of_copy(&directory, &old)?;
 
     // An ordinary commit can remove a fully deleted segment before merge.
     // Apply a custom empty alive set so this source actually reaches the plugin.
@@ -106,7 +177,7 @@ fn spatial_ownership_across_queries_and_merge() -> Result<()> {
         filters,
         RamDirectory::create(),
     )?;
-    assert_eq!(before.elapsed(), Counts { decodes: 10, ..two });
+    assert_eq!(before.elapsed(), two);
     let fresh = merged.reader()?.searcher();
     assert_eq!(fresh.num_docs(), 2);
     check(&fresh, WORLD, &["left"])?;

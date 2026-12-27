@@ -58,7 +58,7 @@ fn local_hits(
     if cells.cell_count() != 0 && !cells.has_doc_ids() {
         return Err(TantivyError::InvalidArgument("missing .docids".into()));
     }
-    let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+    let edges = spatial.edges::<Sphere>()?;
     let mut resolver = EdgeResolver::new(vec![edges]);
     Ok(distance.search(&cells, live, &mut resolver, max_doc))
 }

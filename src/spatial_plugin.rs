@@ -16,7 +16,7 @@ use tantivy_spatial::merge_field::{merge_field, MergeSource};
 use tantivy_spatial::plane::Plane;
 use tantivy_spatial::sphere::Sphere;
 
-use crate::spatial::{open_component, SpatialReaders, EXTENSIONS};
+use crate::spatial::{SpatialFieldReader, SpatialReaders, SpatialSurface, EXTENSIONS};
 use crate::spatial_input::OpaqueGeoJson;
 
 pub(crate) struct RiffleSpatialPlugin;
@@ -28,12 +28,9 @@ enum FieldWriter {
 
 impl FieldWriter {
     fn from_name(name: &str) -> tantivy::Result<Self> {
-        match name {
-            "sphere" => Ok(Self::Sphere(SurfaceFieldWriter::new())),
-            "plane" => Ok(Self::Plane(SurfaceFieldWriter::new())),
-            _ => Err(TantivyError::InvalidArgument(format!(
-                "spatial index '{name}' is not registered"
-            ))),
+        match SpatialSurface::from_name(name)? {
+            SpatialSurface::Sphere => Ok(Self::Sphere(SurfaceFieldWriter::new())),
+            SpatialSurface::Plane => Ok(Self::Plane(SurfaceFieldWriter::new())),
         }
     }
 
@@ -184,67 +181,47 @@ impl SegmentPlugin for RiffleSpatialPlugin {
                 Some(new_doc_id as DocId);
         }
 
-        let source_files = ctx
-            .readers
-            .iter()
-            .map(|reader| {
-                SpatialReaders::get(reader)?;
-                Ok((
-                    open_component(reader, "cells")?,
-                    open_component(reader, "edges")?,
-                ))
-            })
-            .collect::<tantivy::Result<Vec<_>>>()?;
-
         for (field, entry) in ctx.schema.fields() {
             let Some(name) = OpaqueGeoJson::index_name(entry)? else {
                 continue;
             };
-            let owned = source_files
+            let surface = SpatialSurface::from_name(name)?;
+            let fields = ctx
+                .readers
                 .iter()
-                .map(|(cells, edges)| {
-                    let cells = cells
-                        .open_read(field)
-                        .map(|file| file.read_bytes())
-                        .transpose()?;
-                    let edges = edges
-                        .open_read(field)
-                        .map(|file| file.read_bytes())
-                        .transpose()?;
-                    Ok((cells, edges))
-                })
+                .map(|reader| SpatialFieldReader::retained(reader, field))
                 .collect::<tantivy::Result<Vec<_>>>()?;
-            let sources = owned
-                .iter()
-                .enumerate()
-                .map(|(ordinal, (cells, edges))| MergeSource {
-                    cells_bytes: cells.as_deref().unwrap_or(&[]),
-                    edges_bytes: edges.as_deref().unwrap_or(&[]),
-                    segment_name: ctx.readers[ordinal].segment_id().uuid_string(),
-                })
-                .collect::<Vec<_>>();
-            match name {
-                "sphere" => merge_field::<Sphere, _, _, _>(
-                    &sources,
-                    ctx.doc_id_mapping.alive_bitsets(),
-                    cells.for_field(field),
-                    edges.for_field(field),
-                    doc_ids.for_field(field),
-                    &doc_id_inverse,
-                )?,
-                "plane" => merge_field::<Plane, _, _, _>(
-                    &sources,
-                    ctx.doc_id_mapping.alive_bitsets(),
-                    cells.for_field(field),
-                    edges.for_field(field),
-                    doc_ids.for_field(field),
-                    &doc_id_inverse,
-                )?,
-                _ => {
+            let mut sources = Vec::with_capacity(fields.len());
+            for (reader, source) in ctx.readers.iter().zip(&fields) {
+                if source.surface != surface {
                     return Err(TantivyError::InvalidArgument(format!(
-                        "spatial index '{name}' is not registered"
-                    )))
+                        "incompatible spatial surface for field '{}'",
+                        entry.name()
+                    )));
                 }
+                sources.push(MergeSource {
+                    cells_bytes: source.cells_bytes(),
+                    edges_bytes: source.edges_bytes(),
+                    segment_name: reader.segment_id().uuid_string(),
+                });
+            }
+            match surface {
+                SpatialSurface::Sphere => merge_field::<Sphere, _, _, _>(
+                    &sources,
+                    ctx.doc_id_mapping.alive_bitsets(),
+                    cells.for_field(field),
+                    edges.for_field(field),
+                    doc_ids.for_field(field),
+                    &doc_id_inverse,
+                )?,
+                SpatialSurface::Plane => merge_field::<Plane, _, _, _>(
+                    &sources,
+                    ctx.doc_id_mapping.alive_bitsets(),
+                    cells.for_field(field),
+                    edges.for_field(field),
+                    doc_ids.for_field(field),
+                    &doc_id_inverse,
+                )?,
             }
         }
         cells.close()?;

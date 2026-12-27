@@ -16,10 +16,6 @@ use tantivy::{
     Index, IndexMeta, IndexSettings, IndexWriter, Result, SegmentPlugin, SegmentReader,
     TantivyError,
 };
-use tantivy_spatial::cell_index_reader::CellIndexReader;
-use tantivy_spatial::edge_reader::EdgeReader;
-use tantivy_spatial::plane::Plane;
-use tantivy_spatial::sphere::Sphere;
 
 use crate::spatial::SpatialFieldReader;
 use crate::{index_builder, open_index_with_plugins, OpaqueGeoJson};
@@ -113,9 +109,8 @@ fn inventory(path: &Path, index: &Index, files: &BTreeSet<PathBuf>) -> Result<()
 }
 
 fn validate_readers(index: &Index, meta: &IndexMeta) -> Result<()> {
-    // A Raddle declaration has already validated its schema in the factory.
-    // A registered Raddle reader already validated its retained files. Resolve
-    // the typed state here too; the spatial readers below still open by name.
+    // Registered readers have already checked both plugins' layouts.
+    // Require their typed states too, so an unrelated owner cannot pass.
     let rows = Group::from_schema(&meta.schema).is_ok();
     for segment in &meta.segments {
         let reader = SegmentReader::open(&index.segment(segment.clone()))?;
@@ -130,24 +125,8 @@ fn validate_readers(index: &Index, meta: &IndexMeta) -> Result<()> {
             GroupReader::open(&reader)?;
         }
         for (field, entry) in meta.schema.fields() {
-            let Some(surface) = OpaqueGeoJson::index_name(entry)? else {
-                continue;
-            };
-            let data = SpatialFieldReader::open(&reader, field)?
-                .ok_or_else(|| invalid(format!("missing spatial field {}", entry.name())))?;
-            let cells =
-                CellIndexReader::open_with_doc_ids(data.cells_bytes(), data.doc_ids_bytes())?;
-            if cells.cell_count() != 0 && !cells.has_doc_ids() {
-                return Err(invalid("missing spatial document ids"));
-            }
-            match surface {
-                "sphere" => {
-                    EdgeReader::<Sphere>::open(data.edges_bytes())?;
-                }
-                "plane" => {
-                    EdgeReader::<Plane>::open(data.edges_bytes())?;
-                }
-                _ => return Err(invalid(format!("unsupported spatial surface {surface}"))),
+            if OpaqueGeoJson::index_name(entry)?.is_some() {
+                SpatialFieldReader::retained(&reader, field)?;
             }
         }
     }

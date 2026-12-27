@@ -63,7 +63,7 @@ impl BlockCache {
         let field = searcher.schema().get_field("geometry")?;
         let mut fields = HashMap::new();
         for reader in searcher.segment_readers() {
-            // The query reopens the field. No mapping is kept by the cache.
+            // The query gets its own field handles. No mapping is kept by the cache.
             if let Some(source) = IndexedField::open(reader, field)? {
                 fields.insert(source.identity(), DocIdBlocks::build(&source)?);
             }

@@ -12,7 +12,6 @@ use tantivy::{DocAddress, Index, IndexWriter, ReloadPolicy, Searcher, TantivyDoc
 use tantivy_spatial::cell_index_reader::CellIndexReader;
 use tantivy_spatial::clip_options::ClipOptions;
 use tantivy_spatial::clipper::Clipper;
-use tantivy_spatial::edge_reader::EdgeReader;
 use tantivy_spatial::edge_resolver::EdgeResolver;
 use tantivy_spatial::geometry_set::GeometrySet;
 use tantivy_spatial::intersects::Intersects;
@@ -249,7 +248,7 @@ fn direct<S: Surface + Clone>(
     protocol::write_json(&root.join("diagnostics.json"), &diagnostics)?;
     *stage = Stage::Query;
     protocol::progress(root, context, *stage)?;
-    let mut edge_resolver = EdgeResolver::new(vec![EdgeReader::<S>::open(spatial.edges_bytes())?]);
+    let mut edge_resolver = EdgeResolver::new(vec![spatial.edges::<S>()?]);
     let filter = if matches!(case.filter, Filter::None {}) {
         None
     } else {

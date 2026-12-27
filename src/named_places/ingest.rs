@@ -13,9 +13,6 @@ use tantivy::indexer::NoMergePolicy;
 use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, Value as _};
 use tantivy::{Index, IndexSettings, IndexWriter, Searcher, TantivyDocument, Term};
-use tantivy_spatial::cell_index_reader::CellIndexReader;
-use tantivy_spatial::edge_reader::EdgeReader;
-use tantivy_spatial::sphere::Sphere;
 use tempfile::NamedTempFile;
 
 use super::protocol::{PREFIX, RECEIPT};
@@ -223,14 +220,8 @@ fn verify_index(index: &Index, fields: Fields, cursor: &Cursor, dataset: &str) -
         if segment.num_deleted_docs() != 0 {
             return Err("cannot resume an index with deletions".into());
         }
-        let spatial = SpatialFieldReader::open(segment, fields.geometry)?
-            .ok_or("missing spatial field in committed segment")?;
-        let cells =
-            CellIndexReader::open_with_doc_ids(spatial.cells_bytes(), spatial.doc_ids_bytes())?;
-        if cells.cell_count() != 0 && !cells.has_doc_ids() {
-            return Err("missing spatial document ids".into());
-        }
-        EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+        // The registered reader checked all three member layouts at construction.
+        SpatialFieldReader::retained(segment, fields.geometry)?;
     }
     if cursor.line > 0 {
         let find = |line| {

@@ -6,7 +6,6 @@ use clap::Parser;
 use riffle::open_index;
 use riffle::spatial::SpatialFieldReader;
 use tantivy_spatial::cell_index_reader::CellIndexReader;
-use tantivy_spatial::edge_reader::EdgeReader;
 use tantivy_spatial::edge_resolver::EdgeResolver;
 use tantivy_spatial::sphere::Sphere;
 use tantivy_spatial::surface::Surface;
@@ -44,7 +43,7 @@ fn main() -> tantivy::Result<()> {
         };
 
         let cell_reader = CellIndexReader::open(spatial_reader.cells_bytes())?;
-        let edge_reader = EdgeReader::<Sphere>::open(spatial_reader.edges_bytes())?;
+        let edge_reader = spatial_reader.edges::<Sphere>()?;
         let geometry_count = edge_reader.geometry_count();
         let edge_resolver = EdgeResolver::new(vec![edge_reader]);
         let segment_id = seg.segment_id().uuid_string();

@@ -198,50 +198,34 @@ fn evaluate(
             for reader in segments {
                 let outer_bitset = outer_output.bitset_for(&reader.segment_id(), reader.max_doc());
                 let mut result_bitset = BitSet::with_max_value(reader.max_doc());
-                if let Some(spatial) = SpatialFieldReader::open(reader, *field)? {
-                    // Check the cell format even though outer values come from the document
-                    // directory.
-                    CellIndexReader::open(spatial.cells_bytes())?;
-                    let mut outer_docs = BitSetDocSet::from(outer_bitset);
-                    let mut value_heads = Vec::new();
-                    let mut doc_id = outer_docs.doc();
-                    while doc_id != TERMINATED {
-                        value_heads.clear();
-                        implementation.value_heads(
-                            spatial.edges_bytes(),
-                            doc_id,
-                            &mut value_heads,
-                        )?;
-                        for &head in &value_heads {
-                            let query = implementation.prepare_join_query(
-                                spatial.edges_bytes(),
-                                head,
-                                relation,
-                            )?;
-                            for probe_reader in segments {
-                                if let Some(probe) = SpatialFieldReader::open(probe_reader, *field)?
-                                {
-                                    let filter = inner_output.bitset_for(
-                                        &probe_reader.segment_id(),
-                                        probe_reader.max_doc(),
-                                    );
-                                    let hits = query.search(
-                                        &probe,
-                                        probe_reader.max_doc(),
-                                        Some(&filter),
-                                    )?;
-                                    if hits.len() > 0 {
-                                        result_bitset.insert(doc_id);
-                                        break;
-                                    }
-                                }
-                            }
-                            if result_bitset.contains(doc_id) {
+                let spatial = SpatialFieldReader::for_query(reader, *field)?;
+                // Check the cell format even though outer values come from the document
+                // directory.
+                CellIndexReader::open(spatial.cells_bytes())?;
+                let mut outer_docs = BitSetDocSet::from(outer_bitset);
+                let mut value_heads = Vec::new();
+                let mut doc_id = outer_docs.doc();
+                while doc_id != TERMINATED {
+                    value_heads.clear();
+                    implementation.value_heads(&spatial, doc_id, &mut value_heads)?;
+                    for &head in &value_heads {
+                        let query = implementation.prepare_join_query(&spatial, head, relation)?;
+                        for probe_reader in segments {
+                            let probe = SpatialFieldReader::for_query(probe_reader, *field)?;
+                            let filter = inner_output
+                                .bitset_for(&probe_reader.segment_id(), probe_reader.max_doc());
+                            let hits =
+                                query.search(&probe, probe_reader.max_doc(), Some(&filter))?;
+                            if hits.len() > 0 {
+                                result_bitset.insert(doc_id);
                                 break;
                             }
                         }
-                        doc_id = outer_docs.advance();
+                        if result_bitset.contains(doc_id) {
+                            break;
+                        }
                     }
+                    doc_id = outer_docs.advance();
                 }
                 results.insert(reader.segment_id(), SegmentResult::Match(result_bitset));
             }
@@ -258,12 +242,9 @@ fn search_prepared(
 ) -> tantivy::Result<StageOutput> {
     let mut results = HashMap::new();
     for reader in segments {
-        let hits = if let Some(spatial) = SpatialFieldReader::open(reader, field)? {
-            let filter = filters.bitset_for(&reader.segment_id(), reader.max_doc());
-            query.search(&spatial, reader.max_doc(), Some(&filter))?
-        } else {
-            BitSet::with_max_value(reader.max_doc())
-        };
+        let spatial = SpatialFieldReader::for_query(reader, field)?;
+        let filter = filters.bitset_for(&reader.segment_id(), reader.max_doc());
+        let hits = query.search(&spatial, reader.max_doc(), Some(&filter))?;
         results.insert(reader.segment_id(), SegmentResult::Match(hits));
     }
     Ok(StageOutput { results })

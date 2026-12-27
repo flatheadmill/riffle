@@ -31,7 +31,7 @@ fn inventory(segments: &[Segment]) -> Result<Vec<Document>> {
             .spatial
             .as_ref()
             .ok_or("segment has no spatial data")?;
-        let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+        let edges = spatial.edges::<Sphere>()?;
         for doc in 0..segment.max_doc {
             let heads: Vec<_> = edges.value_heads(doc)?.collect();
             if heads.len() != 1 {
@@ -235,7 +235,7 @@ pub fn export(fresh: &Path, merged: &Path, ordinals: &Path, out: &Path) -> Resul
     drop(after);
     let output = &outputs[0];
     let spatial = output.spatial.as_ref().unwrap();
-    let output_edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+    let output_edges = spatial.edges::<Sphere>()?;
     let output_cells = CellIndexReader::open(spatial.cells_bytes())?;
     check_directory(&output_cells)?;
     let mut hashes = BTreeMap::new();
@@ -278,7 +278,7 @@ pub fn export(fresh: &Path, merged: &Path, ordinals: &Path, out: &Path) -> Resul
     for (ordinal, source) in sources.iter().enumerate() {
         let spatial = source.spatial.as_ref().unwrap();
         let cells = CellIndexReader::open(spatial.cells_bytes())?;
-        let edges = EdgeReader::<Sphere>::open(spatial.edges_bytes())?;
+        let edges = spatial.edges::<Sphere>()?;
         check_directory(&cells)?;
         let mut source_hashes = BTreeMap::new();
         // Check complete bits once per member, including unrelated members in whole cells.

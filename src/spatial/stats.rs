@@ -182,6 +182,7 @@ struct CellKey {
 
 /// Compute sphere spatial stats from an opened per-field spatial reader.
 pub fn sphere_stats_for_reader(reader: &SpatialFieldReader) -> io::Result<SpatialStats> {
+    reader.check_surface::<Sphere>()?;
     spatial_stats_for_slices::<Sphere>(
         reader.cells_bytes(),
         reader.edges_bytes(),

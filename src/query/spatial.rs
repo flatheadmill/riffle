@@ -11,7 +11,6 @@ use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError};
 use tantivy_spatial::cell_index_reader::CellIndexReader;
 use tantivy_spatial::contains::Contains;
 use tantivy_spatial::distance::Distance;
-use tantivy_spatial::edge_reader::EdgeReader;
 use tantivy_spatial::edge_resolver::EdgeResolver;
 use tantivy_spatial::geometry_set::GeometrySet;
 use tantivy_spatial::intersects::Intersects;
@@ -23,7 +22,7 @@ use tantivy_spatial::surface::Surface;
 use tantivy_spatial::within::Within;
 
 use super::SpatialRelation;
-use crate::spatial::SpatialFieldReader;
+use crate::spatial::{SpatialFieldReader, SpatialSurface};
 use crate::spatial_input::OpaqueGeoJson;
 
 #[derive(Clone, Debug)]
@@ -149,10 +148,8 @@ struct SpatialWeight {
 
 impl Weight for SpatialWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let hits = match SpatialFieldReader::open(reader, self.field)? {
-            Some(field) => self.query.search(&field, reader.max_doc(), None)?,
-            None => BitSet::with_max_value(reader.max_doc()),
-        };
+        let field = SpatialFieldReader::for_query(reader, self.field)?;
+        let hits = self.query.search(&field, reader.max_doc(), None)?;
         Ok(Box::new(ConstScorer::new(BitSetDocSet::from(hits), boost)))
     }
 
@@ -183,11 +180,16 @@ pub(crate) trait SpatialIndex: Send + Sync {
         predicate: &SpatialPredicate,
     ) -> tantivy::Result<Box<dyn PreparedSpatialQuery>>;
 
-    fn value_heads(&self, edges: &[u8], doc_id: u32, heads: &mut Vec<u32>) -> tantivy::Result<()>;
+    fn value_heads(
+        &self,
+        field: &SpatialFieldReader,
+        doc_id: u32,
+        heads: &mut Vec<u32>,
+    ) -> tantivy::Result<()>;
 
     fn prepare_join_query(
         &self,
-        edges: &[u8],
+        field: &SpatialFieldReader,
         head: u32,
         relation: &SpatialRelation,
     ) -> tantivy::Result<Box<dyn PreparedSpatialQuery>>;
@@ -200,12 +202,9 @@ pub(crate) struct SurfaceIndex<S>(PhantomData<S>);
 pub(crate) fn field_index(schema: &Schema, field: Field) -> tantivy::Result<Box<dyn SpatialIndex>> {
     let name = OpaqueGeoJson::index_name(schema.get_field_entry(field))?
         .ok_or_else(|| TantivyError::InvalidArgument("field is not spatial".into()))?;
-    match name {
-        "sphere" => Ok(Box::new(SurfaceIndex::<Sphere>(PhantomData))),
-        "plane" => Ok(Box::new(SurfaceIndex::<Plane>(PhantomData))),
-        _ => Err(TantivyError::InvalidArgument(format!(
-            "spatial index '{name}' not registered"
-        ))),
+    match SpatialSurface::from_name(name)? {
+        SpatialSurface::Sphere => Ok(Box::new(SurfaceIndex::<Sphere>(PhantomData))),
+        SpatialSurface::Plane => Ok(Box::new(SurfaceIndex::<Plane>(PhantomData))),
     }
 }
 
@@ -246,19 +245,24 @@ impl<S: Surface + Send + Sync + 'static> SpatialIndex for SurfaceIndex<S> {
         Ok(Box::new(query))
     }
 
-    fn value_heads(&self, edges: &[u8], doc_id: u32, heads: &mut Vec<u32>) -> tantivy::Result<()> {
-        heads.extend(EdgeReader::<S>::open(edges)?.value_heads(doc_id)?);
+    fn value_heads(
+        &self,
+        field: &SpatialFieldReader,
+        doc_id: u32,
+        heads: &mut Vec<u32>,
+    ) -> tantivy::Result<()> {
+        heads.extend(field.edges::<S>()?.value_heads(doc_id)?);
         Ok(())
     }
 
     fn prepare_join_query(
         &self,
-        edges: &[u8],
+        field: &SpatialFieldReader,
         head: u32,
         relation: &SpatialRelation,
     ) -> tantivy::Result<Box<dyn PreparedSpatialQuery>> {
         self.validate_join(relation)?;
-        let (_, set) = EdgeReader::<S>::open(edges)?.read_geometry_set(head);
+        let (_, set) = field.edges::<S>()?.read_geometry_set(head);
         let options = CovererOptions::default();
         let query = match relation {
             SpatialRelation::Intersects if S::DIMENSIONS == 2 => PreparedQuery::Plane(
@@ -334,7 +338,7 @@ impl<S: Surface + 'static> PreparedSpatialQuery for PreparedQuery<S> {
         filter: Option<&BitSet>,
     ) -> io::Result<BitSet> {
         let cells = CellIndexReader::open_with_doc_ids(field.cells_bytes(), field.doc_ids_bytes())?;
-        let mut edges = EdgeResolver::new(vec![EdgeReader::<S>::open(field.edges_bytes())?]);
+        let mut edges = EdgeResolver::new(vec![field.edges::<S>()?]);
         Ok(match self {
             Self::Intersects(query) => query.search(&cells, filter, &mut edges, max_doc),
             Self::Contains(query) => query.search(&cells, filter, &mut edges, max_doc),

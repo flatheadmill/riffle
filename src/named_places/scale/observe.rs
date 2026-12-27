@@ -474,11 +474,9 @@ pub(super) fn compare(root: &Path, receipt: &Receipt) -> Result<()> {
     if spatial["reader"] != per_reader
         || spatial["reload"] != per_reader
         || spatial["legacy_total"] != 0
-        || spatial["search"]["readers"] != 0
-        || spatial["search"]["captures"] != 0
-        || spatial["search"]["decodes"] == 0
+        || spatial["search"] != json!(SpatialCounts::default())
     {
-        return Err("expected captured spatial components and per-query composite decoding".into());
+        return Err("expected one spatial decode per component at construction only".into());
     }
     record["after_sha256"] = json!(digest);
     record["executable"] = support::executable_record()?;
@@ -509,8 +507,11 @@ pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
     writer.merge(&ids).wait()?;
     let merge_ns = ns(start);
     let merge_spatial = spatial.elapsed();
-    if merge_spatial.legacy != 0 {
-        return Err("spatial merge reopened a component by name".into());
+    if merge_spatial.legacy != 0
+        || merge_spatial.captures != 3 * merge_spatial.readers
+        || merge_spatial.decodes != merge_spatial.captures
+    {
+        return Err("spatial merge expected one composite decode per captured component".into());
     }
     let start = Instant::now();
     let gc = writer.garbage_collect_files().wait()?;
