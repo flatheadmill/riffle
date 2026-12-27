@@ -1,16 +1,23 @@
-//! Checked reads from a declared spatial index with a fuzzy label family.
+//! Checked reads and controlled writes to a declared spatial index with a fuzzy label family.
 //!
 //! Inspect the opaque commit payload before admitting a snapshot. The
 //! declaration fixes the physical field order, analyzers and spatial owner.
-//! Its handles are valid only for hits read with that declaration.
+//! Handles bind both record admission and hit access to that declaration.
 
 mod declaration;
 mod read;
+mod record;
+mod write;
 
 use std::fmt;
 
-pub use declaration::{Builder, Declaration, Field};
+pub use declaration::{Builder, Declaration, Field, Identity};
 pub use read::{inspect, Hit, Inspection, Limits, Match, Results, Snapshot};
+pub use record::{GeoJson, Record};
+pub use write::{Generation, Prepared, Segment, Writer};
+
+/// Engine sources to retain when recording a workspace lockfile's provenance.
+pub const ENGINE_PACKAGES: &[&str] = &["tantivy", "tantivy-spatial", "tantivy-common"];
 
 pub type Result<T> = std::result::Result<T, Error>;
 

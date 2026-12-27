@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use tantivy::collector::Count;
+use tantivy::collector::{Count, DocSetCollector};
 use tantivy::index::IndexMeta;
-use tantivy::schema::{OwnedValue, Value as _};
-use tantivy::{DocAddress, Index, IndexSettings, Searcher, TantivyDocument};
+use tantivy::query::TermQuery;
+use tantivy::schema::{IndexRecordOption, OwnedValue, Value as _};
+use tantivy::{DocAddress, Index, Searcher, TantivyDocument, Term};
 
-use super::{Declaration, Error, ErrorKind, Field, Result};
+use super::{Declaration, Error, ErrorKind, Field, GeoJson, Result, Segment};
 use crate::fuzzy;
 use crate::query::{QueryParser, QueryPlan};
 
@@ -21,11 +22,15 @@ pub struct Inspection {
 /// Attach the spatial owner and inspect commit metadata without opening a writer.
 pub fn inspect(path: impl AsRef<Path>) -> Result<Inspection> {
     let index = crate::open_opaque_index(path).map_err(Error::engine)?;
-    let meta = index.load_metas().map_err(Error::engine)?;
-    Ok(Inspection { index, meta })
+    Inspection::from_index(index)
 }
 
 impl Inspection {
+    pub(super) fn from_index(index: Index) -> Result<Self> {
+        let meta = index.load_metas().map_err(Error::engine)?;
+        Ok(Self { index, meta })
+    }
+
     pub fn payload(&self) -> Option<&str> {
         self.meta.payload.as_deref()
     }
@@ -35,17 +40,7 @@ impl Inspection {
     /// from another segment generation.
     pub fn snapshot(self, declaration: &Declaration) -> Result<Snapshot> {
         let Self { index, meta } = self;
-        if index.schema() != declaration.schema
-            || meta.schema != declaration.schema
-            || index.settings() != &meta.index_settings
-            || meta.index_settings != IndexSettings::default()
-            || meta.persisted_custom_extensions != crate::opaque_spatial_plugin().extensions()
-        {
-            return Err(Error::new(
-                ErrorKind::IncompatibleSchema,
-                "unexpected index declaration",
-            ));
-        }
+        declaration.check(&index, &meta)?;
         fuzzy::register_tokenizers(&index);
         let searcher = index.reader().map_err(Error::engine)?.searcher();
         let segments = searcher.generation().segments();
@@ -97,12 +92,13 @@ pub struct Match {
 
 struct Pending {
     address: DocAddress,
-    identity: String,
+    identity: Option<String>,
     matched: Option<Match>,
 }
 
-/// Identities and order are settled before the first stored row is read
-/// for display. The iterator retains the snapshot it resolves against.
+/// Search identities and order are settled before fetching rows for display.
+/// Unranked exact lookups defer even the identity until the row is read.
+/// The iterator retains the snapshot it resolves against.
 pub struct Results<'a> {
     snapshot: &'a Snapshot,
     candidates: usize,
@@ -117,6 +113,74 @@ impl Results<'_> {
 }
 
 impl Snapshot {
+    pub fn num_docs(&self) -> u64 {
+        self.searcher.num_docs()
+    }
+
+    pub fn segments(&self) -> Vec<Segment> {
+        self.searcher
+            .segment_readers()
+            .iter()
+            .map(|reader| Segment {
+                id: reader.segment_id().uuid_string(),
+                max_doc: reader.max_doc(),
+                live_docs: reader.num_docs(),
+                deleted_docs: reader.num_deleted_docs(),
+            })
+            .collect()
+    }
+
+    /// Require the field's registered spatial owner on every segment.
+    pub fn verify_spatial(&self, field: &Field<GeoJson>) -> Result<()> {
+        let field = field.resolve(&self.owner)?;
+        for reader in self.searcher.segment_readers() {
+            crate::spatial::SpatialFieldReader::retained(reader, field).map_err(Error::engine)?;
+        }
+        Ok(())
+    }
+
+    /// Exact term lookup for a numeric checkpoint. Check the cardinality
+    /// before fetching even one stored row. Results have no ranking.
+    pub fn exact_unsigned(&self, field: &Field<u64>, value: u64) -> Result<Results<'_>> {
+        let term = Term::from_field_u64(field.resolve(&self.owner)?, value);
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        let addresses = self
+            .searcher
+            .search(&query, &DocSetCollector)
+            .map_err(Error::engine)?;
+        let pending: Vec<_> = addresses
+            .into_iter()
+            .map(|address| Pending {
+                address,
+                identity: None,
+                matched: None,
+            })
+            .collect();
+        Ok(Results {
+            snapshot: self,
+            candidates: pending.len(),
+            pending: pending.into_iter(),
+        })
+    }
+
+    fn fetch(&self, pending: Pending) -> Result<Hit> {
+        let stored: TantivyDocument = self.searcher.doc(pending.address).map_err(Error::engine)?;
+        let identity = match pending.identity {
+            Some(identity) => identity,
+            None => stored
+                .get_first(self.labels.identity)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| Error::new(ErrorKind::MissingIdentity, "missing stored identity"))?
+                .to_owned(),
+        };
+        Ok(Hit {
+            identity,
+            matched: pending.matched,
+            stored,
+            owner: self.owner.clone(),
+        })
+    }
+
     fn plan(&self, text: &str, max_candidates: usize) -> Result<QueryPlan> {
         let mut parser = QueryParser::for_index(self.searcher.index(), vec![self.labels.canonical]);
         parser
@@ -182,7 +246,7 @@ impl Snapshot {
                         })?;
                     hits.push(Pending {
                         address,
-                        identity: identity.to_owned(),
+                        identity: Some(identity.to_owned()),
                         matched: None,
                     });
                 }
@@ -201,7 +265,7 @@ impl Snapshot {
             .into_iter()
             .map(|hit| Pending {
                 address: hit.address,
-                identity: hit.source_id,
+                identity: Some(hit.source_id),
                 matched: Some(Match {
                     label: hit.name,
                     edits: hit.edit_distance,
@@ -222,19 +286,9 @@ impl Iterator for Results<'_> {
     type Item = Result<Hit>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let pending = self.pending.next()?;
-        Some(
-            self.snapshot
-                .searcher
-                .doc(pending.address)
-                .map(|stored| Hit {
-                    identity: pending.identity,
-                    matched: pending.matched,
-                    stored,
-                    owner: self.snapshot.owner.clone(),
-                })
-                .map_err(Error::engine),
-        )
+        self.pending
+            .next()
+            .map(|pending| self.snapshot.fetch(pending))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

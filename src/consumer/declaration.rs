@@ -2,15 +2,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
+use tantivy::index::IndexMeta;
 use tantivy::schema::{
     is_valid_field_name, Field as Physical, IndexRecordOption, Schema, SchemaBuilder,
     TextFieldIndexing, TextOptions, INDEXED, STORED, STRING,
 };
+use tantivy::{Index, IndexSettings};
 
-use super::{Error, ErrorKind, Result};
+use super::{Error, ErrorKind, GeoJson, Result};
 use crate::fuzzy;
 
-/// A stored field of type T. Even an identical slot in a second declaration
+/// A field of type T. Even an identical slot in a second declaration
 /// is not this field. Cloning a handle preserves its original owner.
 #[derive(Clone)]
 pub struct Field<T> {
@@ -38,7 +41,43 @@ pub struct Declaration {
     pub(super) labels: fuzzy::Fields,
 }
 
+/// Canonical engine facts for an application's own checkpoint format.
+pub struct Identity {
+    pub schema_sha256: String,
+    pub settings: serde_json::Value,
+    pub extensions: Vec<String>,
+}
+
 impl Declaration {
+    pub fn identity(&self) -> Result<Identity> {
+        let storage = |error| Error::new(ErrorKind::Storage, error);
+        let bytes = serde_json::to_vec(&self.schema).map_err(storage)?;
+        Ok(Identity {
+            schema_sha256: format!("{:x}", Sha256::digest(bytes)),
+            settings: serde_json::to_value(IndexSettings::default()).map_err(storage)?,
+            extensions: crate::opaque_spatial_plugin()
+                .extensions()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        })
+    }
+
+    pub(super) fn check(&self, index: &Index, meta: &IndexMeta) -> Result<()> {
+        if index.schema() != self.schema
+            || meta.schema != self.schema
+            || index.settings() != &meta.index_settings
+            || meta.index_settings != IndexSettings::default()
+            || meta.persisted_custom_extensions != crate::opaque_spatial_plugin().extensions()
+        {
+            return Err(Error::new(
+                ErrorKind::IncompatibleSchema,
+                "unexpected index declaration",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn builder() -> Builder {
         Builder::default()
     }
@@ -104,11 +143,12 @@ impl Builder {
     }
 
     /// Opaque GeoJSON indexed on the sphere, separate from stored bytes.
-    pub fn sphere(&mut self, name: &str) -> Result<()> {
+    pub fn sphere(&mut self, name: &str) -> Result<Field<GeoJson>> {
         self.reserve(&[name])?;
-        self.schema
-            .add_custom_field(name, "spatial", serde_json::json!({"index":"sphere"}));
-        Ok(())
+        let field =
+            self.schema
+                .add_custom_field(name, "spatial", serde_json::json!({"index":"sphere"}));
+        Ok(self.handle(field))
     }
 
     /// Declare the identity, stored labels and both postings together.
