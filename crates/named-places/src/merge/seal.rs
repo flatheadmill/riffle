@@ -148,7 +148,7 @@ impl Seal {
         let merge = std::env::current_exe()?;
         let mut profile = Profile::new(conversion)?;
         if checkpoint["identity"].get("rows").is_some() {
-            profile.bind_schema(
+            profile.bind_names(
                 checkpoint["identity"]["schema_sha256"]
                     .as_str()
                     .ok_or("missing declaration digest")?,

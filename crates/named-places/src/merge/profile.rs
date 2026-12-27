@@ -61,8 +61,12 @@ enum Expect {
 }
 
 impl Profile {
-    pub(crate) fn bind_schema(&mut self, digest: &str) {
-        self.schema_sha256 = Some(digest.to_owned());
+    // Keep the v1 probes as a prefix. Exercise a correlated label even
+    // on snapshots where there may be no matching rows.
+    pub(crate) fn bind_names(&mut self, digest: &str) {
+        if self.schema_sha256.replace(digest.to_owned()).is_none() {
+            self.sample(r#"names:$exists(language:lkt AND value:"Wazíbló")"#);
+        }
     }
 
     fn add(&mut self, query: &str, options: &[&str], expect: Expect) {
@@ -76,6 +80,11 @@ impl Profile {
 
     fn count(&mut self, query: &str, count: u64) {
         self.add(query, &["--count"], Expect::Count(count));
+    }
+
+    fn sample(&mut self, query: &str) {
+        self.add(query, &[], Expect::Sample);
+        self.add(query, &["--count"], Expect::SampleCount);
     }
 
     fn ids(&mut self, query: &str, ids: &[&str]) {
@@ -171,8 +180,7 @@ impl Profile {
             SD => profile.south_dakota(&join, &towns),
             _ => {
                 for query in ["source_line:1", &join, &towns, PINE] {
-                    profile.add(query, &[], Expect::Sample);
-                    profile.add(query, &["--count"], Expect::SampleCount);
+                    profile.sample(query);
                 }
             }
         }

@@ -216,8 +216,10 @@ missing endpoint, never invent a missing sealed baseline or overwrite
 conflicting evidence.
 
 The exact argument vectors are in `pre-merge.json` (run from the index
-directory, using `--dir .`). The historical South Dakota profile has 27
-commands. Michigan PBF SHA-256
+directory, using `--dir .`). Each v2 profile keeps the v1 commands in order
+and appends a sample and count for `names:$exists(language:lkt AND value:"Wazíbló")`.
+That gives the historical South Dakota snapshot 29 commands instead of 27.
+Michigan PBF SHA-256
 `d31dce2defeab1ea3f9b1d4b499faf3e2474b814810e47797bce6deef938a1f0`
 selects four population counts, three exact source-ID lists and one expected
 refusal. With the `places` function above:
@@ -323,22 +325,26 @@ registry. Keys and language hints are returned from the original tags.
 
 Fresh builds use declaration v2. Each selected label also supplies a row
 in `names` with its exact `key`, optional `language` and original `value`.
-Features without labels supply no rows. These examples use the
+Features without labels supply no rows. If a feature exceeds the row
+admission limits, both build and replay stop at that source line.
+These examples use the
 [query helper above](#query-compact-repeat):
 
 ```sh
 places --query 'names:$exists(language:lkt AND value:"Wazíbló")'
 places --query 'names:$exists(language:en AND value:"Wazíbló")'
 places --query 'names:$exists(language:en) AND names:$exists(value:"Wazíbló")'
-places --query 'label:$fuzzy("Pine Rigde") AND names:$exists(language:lkt) AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)'
+places --query 'tags.place:town AND label:$fuzzy("Pine Rigde") AND names:$exists(language:lkt) AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)'
 ```
 
 In the five-record replay, Pine Ridge (`osm:n30049581`) matches the first
 and third queries, not the second. Its Lakota name is `Wazíbló`; its English
 name is `Pine Ridge`. One [`$exists` call](exists.md) requires a single row.
-The final query finds the misspelled English name inside a spherical polygon
-and independently requires a Lakota label on that feature. The fuzzy witness
-is still `Pine Ridge`. Hits still show labels from the original tags.
+
+The final query finds the town inside a spherical polygon despite the typo.
+The fuzzy witness is `Pine Ridge`; the Lakota label is a separate requirement
+on the same feature. Without `tags.place:town`, the historical South Dakota
+snapshot also returns two areas. Hits show labels from the original tags.
 
 Completed v1 indexes retain the original searches. They reject `names:$exists`
 rather than reporting zero matches. Rebuild into a new directory to add rows;

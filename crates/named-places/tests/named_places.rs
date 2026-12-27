@@ -185,6 +185,11 @@ fn replay_reopens_and_compacts_without_changing_stored_hits() {
     assert_eq!(original, witnesses(&dir));
     names::riverside(&dir, original.last().unwrap());
     let profile = read(&dir.join("pre-merge.json"));
+    let answers = profile["answers"].as_array().unwrap();
+    assert_eq!(answers.last().unwrap()["stdout"], "1\n");
+    let sample = answers[answers.len() - 2]["stdout"].as_str().unwrap();
+    let hit: Value = serde_json::from_str(sample.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(hit["source_id"], "osm:n30049581");
     assert_eq!(
         profile["profile"]["schema_sha256"],
         declaration::v2()

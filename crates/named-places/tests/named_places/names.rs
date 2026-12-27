@@ -1,7 +1,7 @@
 use super::*;
 
 const LAKOTA: &str = r#"names:$exists(language:lkt AND value:"Wazíbló")"#;
-pub(super) const COMBINED: &str = r#"label:$fuzzy("Pine Rigde") AND names:$exists(language:lkt) AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)"#;
+pub(super) const COMBINED: &str = r#"tags.place:town AND label:$fuzzy("Pine Rigde") AND names:$exists(language:lkt) AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)"#;
 
 pub(super) fn riverside(dir: &Path, town: &Value) {
     let pine = search(dir, LAKOTA, &[]);
@@ -41,6 +41,7 @@ pub(super) fn riverside(dir: &Path, town: &Value) {
     .collect();
     assert_eq!(ranked[0]["labels"], json!(expected));
     for negative in [
+        COMBINED.replace("place:town", "place:city"),
         COMBINED.replace("lkt", "es"),
         COMBINED.replace("-103", "-101").replace("-102", "-100"),
         COMBINED.replace("Pine Rigde", "James River"),
