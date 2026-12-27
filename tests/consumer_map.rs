@@ -86,6 +86,43 @@ fn reserved_keys_reject_the_whole_map_before_attachment() {
 }
 
 #[test]
+fn literal_backslashes_survive_both_field_and_json_path_escaping() {
+    let (schema, tags) = declare();
+    let dir = TempDir::new().unwrap();
+    let mut writer = schema.create_writer(dir.path(), MEMORY).unwrap();
+    // The same value under different keys makes a misaddressed hit visible.
+    for (id, key) in [
+        ("plain", "ab"),
+        ("slash", r"a\b"),
+        ("trailing", r"a\"),
+        ("dot", "a.b"),
+        ("slash-dot", r"a\.b"),
+    ] {
+        let mut record = schema.record(id).unwrap();
+        record
+            .string_map(&tags, BTreeMap::from([(key.into(), "Case".into())]))
+            .unwrap();
+        writer.add(record).unwrap();
+    }
+    writer.prepare("test").unwrap().publish().unwrap();
+    let view = writer.snapshot().unwrap();
+    for (query, expected) in [
+        (r"tags.ab:Case", "plain"),
+        (r"tags.a\b:Case", "plain"),
+        (r"tags.a\\b:Case", "plain"),
+        (r"tags.a\\\\b:Case", "slash"),
+        (r"tags.a\\\\:Case", "trailing"),
+        (r"tags.a\.b:Case", "dot"),
+        (r"tags.a\\\\\.b:Case", "slash-dot"),
+    ] {
+        let mut hits = view.search(query, None, LIMITS).unwrap();
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits.next().unwrap().unwrap().identity, expected, "{query}");
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
 fn reserved_query_paths_fail_during_planning_even_without_documents() {
     let (schema, _) = declare();
     let dir = TempDir::new().unwrap();

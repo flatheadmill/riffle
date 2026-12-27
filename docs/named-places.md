@@ -311,6 +311,20 @@ An empty key is indexed at the root: `tags:"Case"` matches only that key,
 not every tag. Keys and query paths cannot contain U+0000 (NUL) or U+0001
 (path separator). These characters remain valid in tag values.
 
+For a literal backslash in a key, write **four backslashes in the query**.
+The field grammar turns four into two, then the JSON path parser turns
+two into one. With only one or two backslashes before a letter, the
+query matches the key without the backslash. A literal dot still needs
+just one preceding backslash.
+In a shell, single quotes preserve the query text:
+
+```sh
+places --query 'tags.a\\\\b:Case'   # key a\b
+places --query 'tags.a\\b:Case'     # key ab, not a\b
+places --query 'tags.a\.b:Case'     # key a.b
+places --query 'tags.a\\\\\.b:Case' # key a\.b
+```
+
 Build and prefix replay reject a tag value over 65,526 UTF-8 bytes rather
 than indexing a truncated value. This applies to names too because every
 name is also stored in `tags`.
