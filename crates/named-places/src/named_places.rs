@@ -1,26 +1,26 @@
 //! Stream one converted OSM snapshot into an index, or query a completed build.
+#[path = "named_places/declaration.rs"]
+mod declaration;
 #[path = "named_places/ingest.rs"]
 mod ingest;
 #[path = "named_places/protocol.rs"]
 mod protocol;
+#[path = "named_places/search.rs"]
+mod search;
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use protocol::RECEIPT;
 use riffle::fuzzy::{self, Fields as FuzzyFields, FOLDED_NAME_TOKENIZER, NAME_TOKENIZER};
-use riffle::query::{QueryParser, QueryPlan};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use serde_json::value::RawValue;
-use serde_json::{json, Value};
 use support::Result;
-use tantivy::collector::Count;
 use tantivy::schema::{
-    Field, IndexRecordOption, OwnedValue, Schema, TextFieldIndexing, TextOptions, Value as _,
-    INDEXED, STORED, STRING,
+    Field, IndexRecordOption, OwnedValue, Schema, TextFieldIndexing, TextOptions, INDEXED, STORED,
+    STRING,
 };
 use tantivy::TantivyDocument;
 
@@ -87,7 +87,7 @@ fn main() -> Result<()> {
             limit,
             max_candidates,
             max_results,
-        } => search(
+        } => search::run(
             &dir,
             &query,
             fuzzy.as_deref(),
@@ -319,117 +319,6 @@ impl Cursor {
         );
         Ok(doc)
     }
-}
-
-fn render(doc: &TantivyDocument, fields: Fields, hit: Option<&fuzzy::Hit>) -> Result<Value> {
-    let text = |field| doc.get_first(field).and_then(|v| v.as_str());
-    let number = |field| doc.get_first(field).and_then(|v| v.as_u64());
-    let geometry = doc
-        .get_first(fields.stored_geometry)
-        .and_then(|v| v.as_bytes())
-        .ok_or("missing geometry")?;
-    let tags = OwnedValue::from(doc.get_first(fields.tags).ok_or("missing tags")?);
-    let tags: Tags = serde_json::from_value(serde_json::to_value(tags)?)?;
-    let labels: Vec<_> = labels(&tags).collect();
-    let refs: Vec<_> = doc
-        .get_all(fields.route_ref)
-        .filter_map(|v| v.as_str())
-        .collect();
-    Ok(json!({
-        "source_id": text(fields.names.identity), "dataset": text(fields.dataset),
-        "representation_id": text(fields.representation), "source_type": text(fields.source_type),
-        "shape": text(fields.shape), "decision": text(fields.decision),
-        "source_ordinal": number(fields.ordinal), "export_ordinal": number(fields.export_ordinal),
-        "source_line": number(fields.source_line), "tags": tags,
-        "geometry": serde_json::from_slice::<Value>(geometry)?,
-        "name": text(fields.name), "labels": labels, "route_ref": refs,
-        "population": number(fields.population), "admin_level": number(fields.admin_level),
-        "match": hit.map(|h| json!({"label":h.name, "edits":h.edit_distance, "folded":h.folded,
-            "extra_tokens":h.extra_tokens})),
-    }))
-}
-
-fn search(
-    dir: &Path,
-    query: &str,
-    input: Option<&str>,
-    count: bool,
-    limit: usize,
-    max_candidates: usize,
-    max_results: usize,
-) -> Result<()> {
-    if limit == 0 || max_candidates == 0 || max_results == 0 {
-        return Err("limit, max_candidates and max_results must be positive".into());
-    }
-    if !dir.join(RECEIPT).is_file() {
-        return Err("missing completed corpus ingest".into());
-    }
-    let index = riffle::open_opaque_index(dir)?;
-    protocol::require_complete(dir, index.load_metas()?.payload.as_deref())?;
-    let (schema, fields) = schema();
-    if index.schema() != schema {
-        return Err("unexpected corpus schema".into());
-    }
-    fuzzy::register_tokenizers(&index);
-    let searcher = index.reader()?.searcher();
-    let mut parser = QueryParser::for_index(&index, vec![fields.names.canonical]);
-    parser.register_fuzzy(fields.names, max_candidates)?;
-    let plan = parser.parse_plan(query)?;
-    if count {
-        println!("{}", searcher.search(&*plan.into_query(), &Count)?);
-        return Ok(());
-    }
-    let mut out = std::io::stdout().lock();
-    let result = match (plan, input) {
-        (QueryPlan::Fuzzy(_), Some(_)) => {
-            return Err("cannot combine --fuzzy with a root $fuzzy".into())
-        }
-        (QueryPlan::Fuzzy(plan), None) => plan.search(&searcher, limit)?,
-        (QueryPlan::Ordinary(query), Some(input)) => fuzzy::search(
-            &index,
-            &searcher,
-            fields.names,
-            input,
-            Some(query),
-            limit,
-            max_candidates,
-        )?,
-        (QueryPlan::Ordinary(query), None) => {
-            let addresses = fuzzy::bounded_matches(&searcher, query.as_ref(), max_results)?;
-            let mut hits = Vec::with_capacity(addresses.len());
-            for addr in addresses {
-                let doc: TantivyDocument = searcher.doc(addr)?;
-                let id = doc
-                    .get_first(fields.names.identity)
-                    .and_then(|v| v.as_str())
-                    .ok_or("missing source ID")?;
-                hits.push((id.to_owned(), addr));
-            }
-            hits.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            writeln!(
-                out,
-                "{}",
-                json!({"candidates":hits.len(),"returned":hits.len().min(limit)})
-            )?;
-            for (_, addr) in hits.into_iter().take(limit) {
-                writeln!(out, "{}", render(&searcher.doc(addr)?, fields, None)?)?;
-            }
-            return Ok(());
-        }
-    };
-    writeln!(
-        out,
-        "{}",
-        json!({"candidates":result.candidates, "returned":result.hits.len()})
-    )?;
-    for hit in result.hits {
-        writeln!(
-            out,
-            "{}",
-            render(&searcher.doc(hit.address)?, fields, Some(&hit))?
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -2,12 +2,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use riffle::consumer::{self, Limits};
 use serde_json::{json, Value};
-use tantivy::collector::DocSetCollector;
-use tantivy::query::AllQuery;
 use tempfile::TempDir;
 
-use super::{ingest, protocol, render, schema, support};
+use super::declaration::declare;
+use super::{ingest, protocol, search, support};
 
 const REPLAY: &str = include_str!("../../tests/fixtures/riverside.jsonl");
 // The long river line (record 3) forces two short byte-boundary batches.
@@ -27,21 +27,23 @@ fn stage(root: &Path, records: &[&str]) {
 }
 
 fn snapshot(dir: &Path) -> (String, Vec<u8>, Vec<Value>) {
-    let index = riffle::open_opaque_index(dir).unwrap();
-    let searcher = index.reader().unwrap().searcher();
-    let (_, fields) = schema();
-    let mut docs: Vec<_> = searcher
-        .search(&AllQuery, &DocSetCollector)
+    let index = consumer::inspect(dir).unwrap();
+    let payload = index.payload().unwrap().to_owned();
+    let (declaration, fields) = declare().unwrap();
+    let snapshot = index.snapshot(&declaration).unwrap();
+    let rows = REPLAY.lines().count();
+    let limits = Limits {
+        limit: rows,
+        max_candidates: rows,
+        max_results: rows,
+    };
+    let mut docs: Vec<_> = snapshot
+        .search("*", None, limits)
         .unwrap()
-        .into_iter()
-        .map(|addr| render(&searcher.doc(addr).unwrap(), fields, None).unwrap())
+        .map(|hit| search::render(&hit.unwrap(), &fields).unwrap())
         .collect();
     docs.sort_by_key(|doc| doc["source_line"].as_u64().unwrap());
-    (
-        index.load_metas().unwrap().payload.unwrap(),
-        fs::read(dir.join("batches.jsonl")).unwrap(),
-        docs,
-    )
+    (payload, fs::read(dir.join("batches.jsonl")).unwrap(), docs)
 }
 
 #[test]

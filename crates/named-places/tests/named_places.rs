@@ -320,6 +320,9 @@ fn statewide_witness_deletion() {
 #[path = "named_places/fuzzy.rs"]
 mod fuzzy_language;
 
+#[path = "named_places/read.rs"]
+mod reads;
+
 #[path = "named_places/resume.rs"]
 mod resume;
 

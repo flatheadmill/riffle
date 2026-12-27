@@ -1,0 +1,55 @@
+//! The field order here is part of the persisted corpus identity.
+use std::collections::BTreeMap;
+
+use riffle::consumer::{Declaration, Field, Result};
+
+pub struct Fields {
+    pub dataset: Field<String>,
+    pub representation: Field<String>,
+    pub source_type: Field<String>,
+    pub shape: Field<String>,
+    pub decision: Field<String>,
+    pub ordinal: Field<u64>,
+    pub export_ordinal: Field<u64>,
+    pub source_line: Field<u64>,
+    pub tags: Field<BTreeMap<String, String>>,
+    pub name: Field<String>,
+    pub route_ref: Field<String>,
+    pub population: Field<u64>,
+    pub admin_level: Field<u64>,
+    pub stored_geometry: Field<Vec<u8>>,
+}
+
+// Match the builder's exact on-disk order, including the label family.
+pub fn declare() -> Result<(Declaration, Fields)> {
+    let mut b = Declaration::builder();
+    let dataset = b.text("dataset")?;
+    let representation = b.text("representation_id")?;
+    let source_type = b.text("source_type")?;
+    let shape = b.text("shape")?;
+    let decision = b.text("decision")?;
+    let ordinal = b.unsigned("source_ordinal")?;
+    let export_ordinal = b.unsigned("export_ordinal")?;
+    let source_line = b.unsigned("source_line")?;
+    let tags = b.string_map("tags")?;
+    let name = b.text("name")?;
+    b.labels("source_id", "label", "name_text", "name_folded")?;
+    let fields = Fields {
+        dataset,
+        representation,
+        source_type,
+        shape,
+        decision,
+        ordinal,
+        export_ordinal,
+        source_line,
+        tags,
+        name,
+        route_ref: b.text("route_ref")?,
+        population: b.unsigned("population")?,
+        admin_level: b.unsigned("admin_level")?,
+        stored_geometry: b.bytes("source_geometry")?,
+    };
+    b.sphere("geometry")?;
+    Ok((b.build()?, fields))
+}
