@@ -12,7 +12,7 @@ Python 3.11+, osmium-tool and Rust with Cargo. From this checkout, choose a
 **new directory outside Git**:
 
 ```sh
-python3 scripts/quickstart.py "$HOME/Downloads/south-dakota-latest.osm.pbf" "$HOME/riffle-sd"
+python3 crates/named-places/scripts/quickstart.py "$HOME/Downloads/south-dakota-latest.osm.pbf" "$HOME/riffle-sd"
 ```
 
 This builds the release binaries, converts the snapshot, indexes it in bounded

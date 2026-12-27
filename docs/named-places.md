@@ -6,7 +6,18 @@ Names, parks, rivers and towns are search predicates, not conversion filters.
 This replaces the old city/town/village FeatureCollection and `--name --bbox`
 example. Old indexes need rebuilding.
 
+The [Named Places package](../crates/named-places/Cargo.toml) builds both
+`named-places` and its sibling `merge`. It is a default workspace member, so
+the root commands below still work. The package still uses Tantivy directly.
+Its checkpoints bind the builder to the workspace `Cargo.lock`. Finish any
+interrupted ingest or sealed merge with the binaries that started it, not
+a rebuild of the new package.
+
 ## Quickstart
+
+The conversion and quickstart scripts moved from the repository's
+`scripts/` directory to `crates/named-places/scripts/`. Binary names and
+the workspace `target/release` directory have not changed.
 
 Use Python 3.11+ (standard library), osmium-tool on `PATH` (tested with
 1.19.1, libosmium 2.23.1) and Rust with Cargo. Save a sorted snapshot from
@@ -17,7 +28,7 @@ a **new directory outside Git**, not a URL or an existing index:
 ```sh
 pbf="$HOME/Downloads/south-dakota-latest.osm.pbf"
 out="$HOME/riffle-sd"
-python3 scripts/quickstart.py "$pbf" "$out"
+python3 crates/named-places/scripts/quickstart.py "$pbf" "$out"
 ```
 
 The [current South Dakota download](https://download.geofabrik.de/north-america/us/south-dakota-latest.osm.pbf)
@@ -64,7 +75,7 @@ If ingest finished but the run was interrupted during or after compaction,
 keep both original binaries in `target/release` and run:
 
 ```sh
-python3 scripts/quickstart.py "$pbf" "$out" --resume-merge
+python3 crates/named-places/scripts/quickstart.py "$pbf" "$out" --resume-merge
 ```
 
 This checks the original PBF, corpus and ingest evidence and [retries
@@ -76,7 +87,7 @@ To start over after conversion, the driver can verify and copy the
 existing corpus rather than convert again:
 
 ```sh
-python3 scripts/quickstart.py "$pbf" "${out}-retry" --from-corpus "$out/corpus"
+python3 crates/named-places/scripts/quickstart.py "$pbf" "${out}-retry" --from-corpus "$out/corpus"
 ```
 
 If the corpus is incomplete or corrupt, omit `--from-corpus`. For interrupted
@@ -92,7 +103,7 @@ and supply a new index directory to `build`.
 
 ```sh
 cargo build --locked --release --bin named-places --bin merge --target-dir target
-python3 scripts/geofabrik.py "$pbf" "$out/corpus"
+python3 crates/named-places/scripts/geofabrik.py "$pbf" "$out/corpus"
 target/release/named-places build --input "$out/corpus" --dir "$out/index" \
     --batch-size 50000 --batch-bytes 33554432
 ```
@@ -225,7 +236,7 @@ third three parks (`osm:w32728596`, `osm:w493609623`, `osm:w53332627`).
 
 Riffle indexed 191,930,881 documents in 3,900 segments. Six merge rounds
 left one segment and a larger index (about 170 GiB). All twelve replies
-from the [US profile](../src/merge/profile.rs) matched byte for byte
+from the [US profile](../crates/named-places/src/merge/profile.rs) matched byte for byte
 before and after merging. Two examples:
 
 * `shape:point AND tags.place:city AND label:$fuzzy("San Fransisco")` with
@@ -262,7 +273,7 @@ object at a time is decoded; neither step builds a statewide in-memory ID set.
 
 * Nodes are points. An open way can only be a line: even `area=yes` does not
   authorize closing it. Such conflicts are counted. For **closed** ways,
-  `area=yes/no` wins. See [the complete table](../scripts/geofabrik.py):
+  `area=yes/no` wins. See [the complete table](../crates/named-places/scripts/geofabrik.py):
   buildings, parks, land use and water generally select areas; highway, rail,
   barrier and flowing water generally select lines, with value-specific
   exceptions. Mixed evidence selects a line; unknown closed ways default to a
@@ -375,9 +386,11 @@ errors reported by Osmium alone are **not** an omission count. The build
 above produced 26 segments, compacted to 7, 2, then 1.
 
 ```sh
-python3 -B tests/quickstart.py  # no download, tools or statewide build
-python3 -B tests/geofabrik.py
+python3 -B crates/named-places/tests/quickstart.py  # no download, tools or statewide build
+python3 -B crates/named-places/tests/geofabrik.py
 cargo test --locked --test named_places
+# Build and test both programs as a single package, including recovery tests.
+cargo test --locked -p named-places
 # Optional; historical digest only. Makes a disposable copy beside the index.
 RIFFLE_SD_INDEX="$out/index" cargo test --locked --release --test named_places \
     statewide -- --ignored
@@ -386,7 +399,8 @@ RIFFLE_MI_INDEX="$mi/index" cargo test --locked --release --test named_places \
     michigan_profile -- --ignored
 ```
 
-[The replay](../tests/fixtures/riverside.jsonl) is five records from this
+[The replay](../crates/named-places/tests/fixtures/riverside.jsonl) is five records from this
 extract, with framing added by the test: Pine Ridge, two parks and the two
-James River ways. It is not the corpus. Data © [OpenStreetMap
+James River ways. It is not the corpus. The composition and historical
+scale tests keep their own [copy](../tests/fixtures/riverside.jsonl). Data © [OpenStreetMap
 contributors](https://www.openstreetmap.org/copyright), ODbL, via Geofabrik.

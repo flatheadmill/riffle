@@ -1,4 +1,4 @@
-"""Run with python3 tests/geofabrik.py (requires osmium-tool)."""
+"""Run with python3 crates/named-places/tests/geofabrik.py (requires osmium-tool)."""
 
 import importlib.util
 import json

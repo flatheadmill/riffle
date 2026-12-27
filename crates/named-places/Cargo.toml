@@ -1,0 +1,23 @@
+[package]
+name = "named-places"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "named-places"
+path = "src/named_places.rs"
+
+[[bin]]
+name = "merge"
+path = "src/merge.rs"
+
+[dependencies]
+riffle = { path = "../.." }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+# Transitional: the application still calls the engine directly.
+tantivy = { workspace = true }

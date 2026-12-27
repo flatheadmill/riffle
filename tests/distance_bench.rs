@@ -9,7 +9,6 @@ use tantivy::schema::Term;
 fn invoke(binary: &str, args: &[&str], success: bool) -> Output {
     let executable = match binary {
         "ingest" => env!("CARGO_BIN_EXE_ingest"),
-        "merge" => env!("CARGO_BIN_EXE_merge"),
         "distance-bench" => env!("CARGO_BIN_EXE_distance-bench"),
         _ => panic!("unknown binary: {binary}"),
     };
@@ -21,6 +20,31 @@ fn invoke(binary: &str, args: &[&str], success: bool) -> Output {
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+// These are untagged engine fixtures. Keep the original pairwise merge
+// ancestry (a final trio instead of a singleton) without a sibling CLI.
+fn compact(index: &Path) {
+    let index = riffle::open_index(index).unwrap();
+    let mut writer: tantivy::IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
+    writer.set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+    loop {
+        let ids = index.searchable_segment_ids().unwrap();
+        if ids.len() <= 1 {
+            break;
+        }
+        let mut pending = Vec::new();
+        let mut rest = ids.as_slice();
+        while !rest.is_empty() {
+            let (group, tail) = rest.split_at(if rest.len() == 3 { 3 } else { 2 });
+            pending.push(writer.merge(group));
+            rest = tail;
+        }
+        for merge in pending {
+            merge.wait().unwrap();
+        }
+    }
+    writer.wait_merging_threads().unwrap();
 }
 
 fn read(path: &Path) -> Value {
@@ -871,20 +895,7 @@ fn test_distance_bench_lifecycle() {
     export(&index, &all, None, false);
     assert_eq!(hash(&all), completed_hash);
 
-    invoke(
-        "merge",
-        &[
-            "--dir",
-            index.to_str().unwrap(),
-            "--target",
-            "1",
-            "--segments",
-            "2",
-            "--threads",
-            "1",
-        ],
-        true,
-    );
+    compact(&index);
     let merged = root.join("merged-run");
     let merged_reference = root.join("merged-reference");
     reference(&index, &manifest, &merged_reference);
@@ -1151,18 +1162,7 @@ fn test_origin_export_uses_whole_cells_and_checks_restrictions() {
         assert!(entry.path().is_file());
         fs::copy(entry.path(), merged.join(entry.file_name())).unwrap();
     }
-    invoke(
-        "merge",
-        &[
-            "--dir",
-            merged.to_str().unwrap(),
-            "--target",
-            "1",
-            "--segments",
-            "2",
-        ],
-        true,
-    );
+    compact(&merged);
     let selection = root.join("ordinals.json");
     write(&selection, &json!([1]));
     let out = root.join("origins");

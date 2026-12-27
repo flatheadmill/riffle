@@ -3,8 +3,6 @@
 mod ingest;
 #[path = "named_places/protocol.rs"]
 mod protocol;
-#[allow(dead_code)]
-#[path = "distance_bench/support.rs"]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +32,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Index the directory produced by scripts/geofabrik.py.
+    /// Index the directory produced by crates/named-places/scripts/geofabrik.py.
     Build {
         #[arg(long)]
         input: PathBuf,

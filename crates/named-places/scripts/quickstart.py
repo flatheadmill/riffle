@@ -15,7 +15,8 @@ import tempfile
 import time
 
 
-ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = Path(__file__).resolve().parents[1]
+ROOT = PACKAGE.parents[1]
 TARGET = ROOT / "target"
 PLACES = TARGET / "release/named-places"
 MERGE = TARGET / "release/merge"
@@ -242,7 +243,7 @@ def quickstart(pbf, out, reuse=None, resume=False):
                         with (reuse / file).open("rb") as src, (corpus / file).open("xb") as dst:
                             shutil.copyfileobj(src, dst)
             else:
-                run("convert", [sys.executable, ROOT / "scripts/geofabrik.py", pbf, corpus])
+                run("convert", [sys.executable, PACKAGE / "scripts/geofabrik.py", pbf, corpus])
         manifest = verify_corpus(corpus, checksum)
         if not resume:
             run("ingest", [PLACES, "build", "--input", corpus, "--dir", index,

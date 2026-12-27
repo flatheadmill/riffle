@@ -62,7 +62,7 @@ class Quickstart(unittest.TestCase):
 
     def test_failed_conversion_retains_log_and_stops(self):
         def fail(command, **kwargs):
-            if command[1] == qs.ROOT / "scripts/geofabrik.py":
+            if command[1] == Path(__file__).resolve().parents[1] / "scripts/geofabrik.py":
                 print("conversion failed", file=kwargs["stdout"])
                 raise subprocess.CalledProcessError(9, command)
 
@@ -73,8 +73,13 @@ class Quickstart(unittest.TestCase):
                 qs.quickstart(self.pbf, self.out)
         self.assertEqual(caught.exception.returncode, 9)
         build, convert = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(build[:8], ["cargo", "build", "--locked", "--release",
-                                     "--bin", "named-places", "--bin", "merge"])
+        workspace = Path(__file__).resolve().parents[3]
+        self.assertEqual(run.call_args_list[0].kwargs["cwd"], workspace)
+        self.assertEqual(build, ["cargo", "build", "--locked", "--release",
+                                 "--bin", "named-places", "--bin", "merge",
+                                 "--target-dir", workspace / "target"])
+        self.assertEqual(qs.PLACES, workspace / "target/release/named-places")
+        self.assertEqual(qs.MERGE, workspace / "target/release/merge")
         self.assertEqual(convert[2:], [self.pbf, self.out / "corpus"])
         self.assertIn("conversion failed", (self.out / "convert.log").read_text())
         self.assertFalse((self.out / "complete.json").exists())

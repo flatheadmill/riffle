@@ -98,7 +98,20 @@ fn cursor_is_not_transplantable() {
     partial(root.path(), &dir);
     let path = dir.join("meta.json");
     let original = read(&path);
+    let builder = &checkpoint(&original)["identity"]["builder"];
+    let hash = |file: &str| format!("{:x}", Sha256::digest(fs::read(file).unwrap()));
+    assert_eq!(builder["sha256"], hash(env!("CARGO_BIN_EXE_named-places")));
+    let lock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
+    assert_eq!(builder["cargo_lock_sha256"], hash(lock));
+    assert_eq!(builder["package_version"], env!("CARGO_PKG_VERSION"));
+    assert!(!builder["dependencies"].as_array().unwrap().is_empty());
+    assert_eq!(builder["unused_patches"], json!([]));
     for (field, replacement, reason) in [
+        (
+            "/identity/builder/cargo_lock_sha256",
+            json!("different workspace lock"),
+            "identity mismatch",
+        ),
         (
             "/identity/builder/sha256",
             json!("different executable"),

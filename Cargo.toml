@@ -1,5 +1,7 @@
 [workspace]
-members = ["query-grammar", "crates/raddle"]
+members = ["query-grammar", "crates/raddle", "crates/named-places"]
+# Keep root cargo build --bin and cargo test --test commands working after the move.
+default-members = [".", "crates/named-places"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -10,10 +12,6 @@ common = { package = "tantivy-common", git = "https://github.com/flatheadmill/ta
 name = "riffle"
 version = "0.1.0"
 edition = "2021"
-
-[[bin]]
-name = "merge"
-path = "src/merge.rs"
 
 [[bin]]
 name = "ingest"
@@ -46,10 +44,6 @@ path = "src/executor.rs"
 [[bin]]
 name = "stats"
 path = "src/stats.rs"
-
-[[bin]]
-name = "named-places"
-path = "src/named_places.rs"
 
 [[bin]]
 name = "raddle-scale"
