@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use declaration::Fields;
-use riffle::consumer::{Declaration, Record};
+use riffle::consumer::{Child, Declaration, Group, Record};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use support::Result;
@@ -103,6 +103,47 @@ struct Label<'a> {
     value: &'a str,
 }
 
+// Only v2 builds and replays source records. Resolve these handles once
+// per stream; stored-hit rendering continues to use the source tags.
+struct Names<'a> {
+    group: &'a Group,
+    key: Child,
+    language: Child,
+    value: Child,
+}
+
+impl<'a> Names<'a> {
+    fn new(declaration: &'a Declaration) -> Result<Self> {
+        let group = declaration.group().ok_or("missing names declaration")?;
+        let [key, language, value] = declaration::CHILDREN;
+        Ok(Self {
+            group,
+            key: group.child(key)?,
+            language: group.child(language)?,
+            value: group.child(value)?,
+        })
+    }
+
+    fn attach(&self, record: &mut Record<'_>, tags: &Tags) -> Result<bool> {
+        let mut rows = Vec::new();
+        for label in labels(tags) {
+            record.label(label.value);
+            let mut row = self.group.row();
+            row.text(&self.key, label.key)?;
+            if let Some(language) = label.language {
+                row.text(&self.language, language)?;
+            }
+            row.text(&self.value, label.value)?;
+            rows.push(row);
+        }
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        record.rows(rows)?;
+        Ok(true)
+    }
+}
+
 // A syntactic hint, not a language registry. In particular, do not index
 // name:etymology:wikidata, name:signed, etc. as names.
 fn localized(suffix: &str) -> bool {
@@ -169,6 +210,7 @@ impl Cursor {
         f: Feature<'_>,
         declaration: &'a Declaration,
         fields: &Fields,
+        names: &Names<'_>,
         dataset: &str,
     ) -> Result<Record<'a>> {
         let source = f.source;
@@ -221,12 +263,7 @@ impl Cursor {
         if let Some(name) = tags.get("name") {
             record.text(&fields.name, name)?;
         }
-        let mut labeled = false;
-        for label in labels(&tags) {
-            record.label(label.value);
-            labeled = true;
-        }
-        self.labeled += u64::from(labeled);
+        self.labeled += u64::from(names.attach(&mut record, &tags)?);
         if let Some(raw) = tags.get("ref") {
             for part in raw
                 .split(';')

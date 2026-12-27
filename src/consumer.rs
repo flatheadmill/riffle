@@ -24,7 +24,7 @@ pub use rows::{Child, Group, Row};
 pub use write::Writer;
 
 /// Engine sources to retain when recording a workspace lockfile's provenance.
-pub const ENGINE_PACKAGES: &[&str] = &["tantivy", "tantivy-spatial", "tantivy-common"];
+pub const ENGINE_PACKAGES: &[&str] = &["tantivy", "tantivy-spatial", "tantivy-common", "raddle"];
 
 pub type Result<T> = std::result::Result<T, Error>;
 

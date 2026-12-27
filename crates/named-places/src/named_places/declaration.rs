@@ -21,8 +21,19 @@ pub struct Fields {
     pub geometry: Field<GeoJson>,
 }
 
-// Build, replay and search all use this exact order.
-pub fn declare() -> Result<(Declaration, Fields)> {
+pub const GROUP: &str = "names";
+pub const CHILDREN: [&str; 3] = ["key", "language", "value"];
+
+pub fn v1() -> Result<(Declaration, Fields)> {
+    declare(false)
+}
+
+pub fn v2() -> Result<(Declaration, Fields)> {
+    declare(true)
+}
+
+// Both versions have the exact v1 field order. Only v2 appends a group.
+fn declare(with_names: bool) -> Result<(Declaration, Fields)> {
     let mut b = Declaration::builder();
     let dataset = b.text("dataset")?;
     let representation = b.text("representation_id")?;
@@ -52,5 +63,8 @@ pub fn declare() -> Result<(Declaration, Fields)> {
         stored_geometry: b.bytes("source_geometry")?,
         geometry: b.sphere("geometry")?,
     };
+    if with_names {
+        b.repeated_strings(GROUP, &CHILDREN)?;
+    }
     Ok((b.build()?, fields))
 }

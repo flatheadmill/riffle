@@ -1,6 +1,10 @@
 // Merge segments in an index directory. Segments are merged in groups, repeating
 // until the target segment count is reached.
 
+// Select the same exact declaration as search, without rendering its stored fields.
+#[allow(dead_code)]
+#[path = "named_places/declaration.rs"]
+pub(crate) mod declaration;
 #[path = "merge/profile.rs"]
 pub(crate) mod profile;
 #[path = "named_places/protocol.rs"]
@@ -76,11 +80,18 @@ pub(crate) fn run(args: Args, search: &Path) -> Result<()> {
     let mut writer = Maintenance::open(&args.dir, args.threads)?;
     let meta = writer.generation()?;
     let seal = protocol::require_complete(args.dir.as_ref(), meta.payload.as_deref())?
-        .map(|state| {
+        .map(|checkpoint| {
+            // Never admit a tagged layout from the unlocked preflight.
+            let locked = inspect(&args.dir)?;
+            if locked.payload() != meta.payload.as_deref() {
+                return Err("checkpoint changed under maintenance lock".into());
+            }
+            protocol::select(&locked, Some(&checkpoint))?;
+            drop(locked);
             if !writer.damaged_files()?.is_empty() {
                 return Err("damaged committed index files".into());
             }
-            seal::Seal::open(&args, &meta, state, &mut writer, search)
+            seal::Seal::open(&args, &meta, checkpoint, &mut writer, search)
         })
         .transpose()?;
     drop(meta);

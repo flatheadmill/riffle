@@ -33,7 +33,7 @@ fn declared_reads_bind_fields_and_separate_the_three_limits() {
     stage(root.path(), &points.join("\n"));
     records(build(&dir, &["--batch-size", "1"]));
     let before = files(&dir);
-    let (schema, fields) = declaration::declare().unwrap();
+    let (schema, fields) = declaration::v2().unwrap();
     let index = inspect(&dir).unwrap();
     let meta = read(&dir.join("meta.json"));
     assert_eq!(index.payload(), meta["payload"].as_str());
@@ -82,7 +82,7 @@ fn declared_reads_bind_fields_and_separate_the_three_limits() {
         let bytes = hit.bytes(&fields.stored_geometry).unwrap().unwrap();
         assert_eq!(bytes, br#"{"coordinates":[0,0],"type":"Point"}"#);
     }
-    let (_, other) = declaration::declare().unwrap();
+    let (_, other) = declaration::v2().unwrap();
     assert_eq!(
         first.text(&other.name).unwrap_err().kind(),
         ErrorKind::ForeignField
@@ -131,7 +131,7 @@ fn a_payload_only_seal_invalidates_an_unfinished_open() {
     stage(root.path(), REPLAY);
     // One segment: sealing only, no group to rewrite or reorder.
     records(build(&dir, &[]));
-    let (schema, _) = declaration::declare().unwrap();
+    let (schema, _) = declaration::v2().unwrap();
     let pending = inspect(&dir).unwrap();
     let before = read(&dir.join("meta.json"));
     records(
@@ -160,23 +160,25 @@ fn a_payload_only_seal_invalidates_an_unfinished_open() {
 }
 
 #[test]
-fn cold_snapshot_survives_delete_and_retired_spatial_paths() {
+fn cold_snapshot_survives_delete_and_retired_spatial_and_row_paths() {
     let root = TempDir::new().unwrap();
     let dir = root.path().join("index");
     stage(root.path(), REPLAY);
     records(build(&dir, &["--batch-size", "2"]));
-    let (schema, _) = declaration::declare().unwrap();
+    let (schema, _) = declaration::v2().unwrap();
     let old = inspect(&dir).unwrap().snapshot(&schema).unwrap();
+    let pine = search(&dir, names::COMBINED, &[]);
+    assert_eq!(pine.len(), 1);
+    let extensions = schema.identity().unwrap().extensions;
     let paths: Vec<_> = files(&dir)
         .into_keys()
         .filter(|p| {
-            matches!(
-                p.extension().and_then(|s| s.to_str()),
-                Some("cells" | "edges" | "docids")
-            )
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| extensions.iter().any(|expected| expected == ext))
         })
         .collect();
-    assert_eq!(paths.len(), 9);
+    assert_eq!(paths.len(), 24);
     delete(&dir, "osm:w219666055");
     let detached = inspect(&dir).unwrap();
     assert!(!detached
@@ -189,14 +191,20 @@ fn cold_snapshot_survives_delete_and_retired_spatial_paths() {
 
     let fresh = inspect(&dir).unwrap().snapshot(&schema).unwrap();
     assert_eq!(fresh.count(CROSS, 2).unwrap(), 0);
+    let combined = format!(r#"{CROSS} AND names:$exists(key:name AND value:"James River")"#);
+    assert_eq!(fresh.count(&combined, 2).unwrap(), 0);
     let hit = old
-        .search(CROSS, None, ONE)
+        .search(&combined, None, ONE)
         .unwrap()
         .next()
         .unwrap()
         .unwrap();
     assert_eq!(hit.identity, "osm:w219666055");
     assert_eq!(old.count(TOUCH, 2).unwrap(), 1);
+    assert_eq!(search(&dir, names::COMBINED, &[]), pine);
+    delete(&dir, "osm:n30049581");
+    assert!(search(&dir, names::COMBINED, &[]).is_empty());
+    assert_eq!(old.count(names::COMBINED, 1).unwrap(), 1);
 }
 
 #[test]

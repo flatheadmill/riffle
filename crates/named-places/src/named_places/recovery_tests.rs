@@ -6,7 +6,7 @@ use riffle::consumer::{self, Limits};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use super::declaration::declare;
+use super::declaration::v2;
 use super::{ingest, protocol, search, support};
 
 const REPLAY: &str = include_str!("../../tests/fixtures/riverside.jsonl");
@@ -29,7 +29,7 @@ fn stage(root: &Path, records: &[&str]) {
 fn snapshot(dir: &Path) -> (String, Vec<u8>, Vec<Value>) {
     let index = consumer::inspect(dir).unwrap();
     let payload = index.payload().unwrap().to_owned();
-    let (declaration, fields) = declare().unwrap();
+    let (declaration, fields) = v2().unwrap();
     let snapshot = index.snapshot(&declaration).unwrap();
     let rows = REPLAY.lines().count();
     let limits = Limits {
@@ -132,7 +132,7 @@ fn a_commit_may_include_multiple_memory_flushes() {
     );
     for resume in [false, true] {
         ingest::build(root.path(), &dir, 1000, 33_554_432, resume).unwrap();
-        let (declaration, _) = declare().unwrap();
+        let (declaration, _) = v2().unwrap();
         let snapshot = consumer::inspect(&dir)
             .unwrap()
             .snapshot(&declaration)

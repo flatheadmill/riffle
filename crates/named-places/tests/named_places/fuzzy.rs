@@ -217,7 +217,7 @@ fn candidate_refusals_identify_the_overflowing_scope() {
 #[test]
 fn live_thresholds_and_stable_order_across_reload_and_merge() {
     let (_root, dir) = replay();
-    let (schema, _) = declaration::declare().unwrap();
+    let (schema, _) = declaration::v2().unwrap();
     let snapshot = || inspect(&dir).unwrap().snapshot(&schema).unwrap();
     let before = snapshot();
     assert_eq!(before.segments().len(), 3);

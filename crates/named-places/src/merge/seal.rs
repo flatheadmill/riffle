@@ -79,19 +79,19 @@ impl Seal {
     pub(super) fn open(
         args: &Args,
         meta: &Generation,
-        state: Value,
+        checkpoint: Value,
         writer: &mut Maintenance,
         search: &Path,
     ) -> Result<Self> {
         let dir = PathBuf::from(&args.dir);
         let original = meta.payload.as_deref().ok_or("missing ingest payload")?;
+        let state = protocol::checkpoint(original)?;
         let sealed = state["phase"] == "sealed_for_merge";
         let eof = if sealed {
             state["eof_payload"].as_str().ok_or("missing sealed EOF")?
         } else {
             original
         };
-        let checkpoint = protocol::checkpoint(eof)?;
         let ingest = fs::read(dir.join(protocol::RECEIPT))?;
         let receipt: Value = serde_json::from_slice(&ingest)?;
         let dataset = checkpoint["identity"]["dataset"]
@@ -146,7 +146,14 @@ impl Seal {
         }
 
         let merge = std::env::current_exe()?;
-        let profile = Profile::new(conversion)?;
+        let mut profile = Profile::new(conversion)?;
+        if checkpoint["identity"].get("rows").is_some() {
+            profile.bind_schema(
+                checkpoint["identity"]["schema_sha256"]
+                    .as_str()
+                    .ok_or("missing declaration digest")?,
+            );
+        }
         let parameters =
             json!({"target":args.target, "segments":args.segments, "threads":args.threads});
         let binding = json!({

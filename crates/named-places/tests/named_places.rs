@@ -6,8 +6,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-#[path = "../src/named_places/declaration.rs"]
-mod declaration;
+// Run the same merge driver in a subprocess with test-only process-exit
+// hooks. Both the driver and the production CLI use the real search binary.
+#[allow(dead_code)]
+#[path = "../src/merge.rs"]
+mod driver;
+use driver::declaration;
 
 fn run(dir: &Path, command: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_named-places"))
@@ -75,11 +79,11 @@ fn compact(dir: &Path) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let (schema, _) = declaration::declare().unwrap();
-    let snapshot = riffle::consumer::inspect(dir)
-        .unwrap()
-        .snapshot(&schema)
+    let index = riffle::consumer::inspect(dir).unwrap();
+    let (schema, _) = index
+        .select([declaration::v1().unwrap(), declaration::v2().unwrap()])
         .unwrap();
+    let snapshot = index.snapshot(&schema).unwrap();
     assert_eq!(snapshot.segments().len(), 1);
 }
 
@@ -176,8 +180,20 @@ fn replay_reopens_and_compacts_without_changing_stored_hits() {
         "2 candidates",
     );
     let original = witnesses(&dir);
+    names::riverside(&dir, original.last().unwrap());
     compact(&dir);
     assert_eq!(original, witnesses(&dir));
+    names::riverside(&dir, original.last().unwrap());
+    let profile = read(&dir.join("pre-merge.json"));
+    assert_eq!(
+        profile["profile"]["schema_sha256"],
+        declaration::v2()
+            .unwrap()
+            .0
+            .identity()
+            .unwrap()
+            .schema_sha256
+    );
 }
 
 // Deliberately leave the application namespace on a disposable index.
@@ -185,7 +201,10 @@ fn replay_reopens_and_compacts_without_changing_stored_hits() {
 const DETACHED: &str = "disposable-delete-test";
 
 fn delete(dir: &Path, source: &str) {
-    let (schema, _) = declaration::declare().unwrap();
+    let (schema, _) = riffle::consumer::inspect(dir)
+        .unwrap()
+        .select([declaration::v1().unwrap(), declaration::v2().unwrap()])
+        .unwrap();
     let mut writer = schema.open_writer(dir, 15_000_000).unwrap();
     writer.delete(source).unwrap();
     writer.prepare(DETACHED).unwrap().publish().unwrap();
@@ -325,6 +344,9 @@ fn statewide_witness_deletion() {
 
 #[path = "named_places/fuzzy.rs"]
 mod fuzzy_language;
+
+#[path = "named_places/names.rs"]
+mod names;
 
 #[path = "named_places/read.rs"]
 mod reads;

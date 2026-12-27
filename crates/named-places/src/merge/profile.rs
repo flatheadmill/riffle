@@ -36,6 +36,10 @@ const PINE: &str = r#"tags.place:town AND label:$fuzzy("Pine Rigde") AND geometr
 #[derive(Serialize)]
 pub(crate) struct Profile {
     name: &'static str,
+    // Only v2 binds the declaration here. Preserve the exact v1 profile
+    // and its digest while sharing every source-specific query oracle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_sha256: Option<String>,
     probes: Vec<Probe>,
 }
 
@@ -57,6 +61,10 @@ enum Expect {
 }
 
 impl Profile {
+    pub(crate) fn bind_schema(&mut self, digest: &str) {
+        self.schema_sha256 = Some(digest.to_owned());
+    }
+
     fn add(&mut self, query: &str, options: &[&str], expect: Expect) {
         let mut args = vec!["search", "--dir", ".", "--query", query];
         args.extend_from_slice(options);
@@ -112,6 +120,7 @@ impl Profile {
         };
         let mut profile = Profile {
             name,
+            schema_sha256: None,
             probes: vec![],
         };
         profile.count(

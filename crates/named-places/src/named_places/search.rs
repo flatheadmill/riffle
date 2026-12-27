@@ -5,7 +5,7 @@ use std::path::Path;
 use riffle::consumer::{self, ErrorKind, Hit, Limits};
 use serde_json::{json, Value};
 
-use super::declaration::{declare, Fields};
+use super::declaration::Fields;
 use super::{labels, protocol, Result};
 
 pub(super) fn render(hit: &Hit, fields: &Fields) -> Result<Value> {
@@ -53,8 +53,8 @@ pub(super) fn run(
         return Err("missing completed corpus ingest".into());
     }
     let index = consumer::inspect(dir)?;
-    protocol::require_complete(dir, index.payload())?;
-    let (declaration, fields) = declare()?;
+    let eof = protocol::require_complete(dir, index.payload())?;
+    let (declaration, fields) = protocol::select(&index, eof.as_ref())?;
     let snapshot = index.snapshot(&declaration).map_err(diagnostic)?;
     if count {
         println!("{}", snapshot.count(query, max_candidates)?);

@@ -60,7 +60,7 @@ Approximate sizes for the historical extract, **not** peak space requirements:
 | --- | ---: | --- |
 | Original `.osm.pbf` | 41 MiB | Raw OSM nodes, way references and relations. Keep it to reproduce conversion or change shape policy. |
 | `corpus/` | 473 MiB | Flattened GeoJSON Text Sequence, manifest and ledgers. Keep it to rebuild without converting; the manifest records the PBF header and digests. |
-| `index/` | 680 MiB | Compacted Tantivy/S2 index. Keep the **whole directory**, including the ingest receipt, to search. |
+| `index/` | 680 MiB | Historical v1 index, before repeated names. Keep the **whole directory**, including the ingest receipt, to search. |
 
 Allow several GiB extra for the temporary SQLite join, overlapping segments
 during merging and Rust builds. Search does not need the PBF or corpus once
@@ -130,7 +130,7 @@ index. Older completed indexes can still be searched and merged, not resumed.
 
 The writer commits the byte boundary, source identity, counts and digests
 with the data in Tantivy's metadata. Under the exclusive writer lock, resume
-checks the schema, spatial components, file checksums, document counts and
+checks the schema, spatial and row components, file checksums, document counts and
 last indexed source line. It reads and transforms the committed source prefix
 again to verify its digest, ordering and batch boundaries, **without indexing
 those rows again**. This costs a sequential replay. It never trusts a
@@ -318,6 +318,34 @@ optional hyphenated 1–8 character alphanumeric subtags), not a language
 registry. Keys and language hints are returned from the original tags.
 `name:etymology:wikidata` is not a label. Free text uses `name_text`;
 `name_folded` adds ASCII folding.
+
+### Repeated names
+
+Fresh builds use declaration v2. Each selected label also supplies a row
+in `names` with its exact `key`, optional `language` and original `value`.
+Features without labels supply no rows. These examples use the
+[query helper above](#query-compact-repeat):
+
+```sh
+places --query 'names:$exists(language:lkt AND value:"Wazíbló")'
+places --query 'names:$exists(language:en AND value:"Wazíbló")'
+places --query 'names:$exists(language:en) AND names:$exists(value:"Wazíbló")'
+places --query 'label:$fuzzy("Pine Rigde") AND names:$exists(language:lkt) AND geometry:$intersects(-103 42.7, -102 42.7, -102 43.3, -103 43.3)'
+```
+
+In the five-record replay, Pine Ridge (`osm:n30049581`) matches the first
+and third queries, not the second. Its Lakota name is `Wazíbló`; its English
+name is `Pine Ridge`. One [`$exists` call](exists.md) requires a single row.
+The final query finds the misspelled English name inside a spherical polygon
+and independently requires a Lakota label on that feature. The fuzzy witness
+is still `Pine Ridge`. Hits still show labels from the original tags.
+
+Completed v1 indexes retain the original searches. They reject `names:$exists`
+rather than reporting zero matches. Rebuild into a new directory to add rows;
+neither resume nor merge changes the declaration. Use the original binaries
+to continue an existing seal. The checkpoint format remains
+`riffle.named-places/1:`; v2 adds a `rows` block beside `spatial` and binds
+the schema digest in the merge profile without changing its source probes.
 
 ## Fuzzy membership and ranking
 

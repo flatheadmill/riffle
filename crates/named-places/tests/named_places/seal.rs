@@ -3,12 +3,6 @@ use riffle::consumer::{inspect, Declaration, Maintenance};
 
 use super::*;
 
-// Run the same driver in a subprocess with test-only process-exit hooks. The
-// production CLI has no fault controls. Both use the real search executable.
-#[allow(dead_code)]
-#[path = "../../src/merge.rs"]
-mod driver;
-
 fn rounds(dir: &Path) -> Vec<Value> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap()
@@ -43,6 +37,50 @@ fn merge(dir: &Path, options: &[&str]) -> Output {
         .args(options)
         .output()
         .unwrap()
+}
+
+#[test]
+fn historical_profiles_are_unchanged_and_rows_bind_the_same_probes_separately() {
+    for (source, admitted, lines, points, polygons, digest) in [
+        (
+            "f108a6f65c5162016e58c10e494f990753a4e53ad00442facbeb86d9df5272e5",
+            1_225_614,
+            264_403,
+            722_003,
+            239_208,
+            "60cd9f959a8edd15ce38dd26aa464e8072bda6f793b13521dc17ea523c3d1658",
+        ),
+        (
+            "e87f626315abd5218113af495838480aeb74af03566c3d6969036506858686e8",
+            191_930_881,
+            58_818_225,
+            42_212_969,
+            90_899_687,
+            "c5ebf7ad82f97b9dad0a177d15059699173e7c33b1bb9568e9dd663180db6c70",
+        ),
+    ] {
+        let manifest = json!({"source_sha256":source, "counts":{"admitted":admitted},
+            "shapes":{"line":lines, "point":points, "polygon":polygons}});
+        let mut profile = driver::profile::Profile::new(&manifest).unwrap();
+        let original = json!(profile);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(original.to_string())),
+            digest
+        );
+        let schema = declaration::v2()
+            .unwrap()
+            .0
+            .identity()
+            .unwrap()
+            .schema_sha256;
+        profile.bind_schema(&schema);
+        let mut combined = json!(profile);
+        assert_eq!(
+            combined.as_object_mut().unwrap().remove("schema_sha256"),
+            Some(json!(schema))
+        );
+        assert_eq!(combined, original);
+    }
 }
 
 #[test]

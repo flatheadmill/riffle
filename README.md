@@ -27,8 +27,11 @@ twelve search replies byte for byte.
 
 ## Repeated rows
 
-On a Raddle group, `tags:$exists(key:amenity AND value:school)` requires
-both values in **one row**. Two `$exists` calls can match different rows.
+New Named Places indexes support
+`names:$exists(language:lkt AND value:"Wazíbló")`. The language and exact
+value must come from **one row**. Two `$exists` calls can match different
+rows. [Combine a language filter with a fuzzy name and a spherical
+polygon](docs/named-places.md#repeated-names).
 See [exact same-row membership](docs/exists.md) for the typed API and
 combined Raddle/S2 fixture. The quickstart's `tags` field is ordinary JSON.
 The separate [South Dakota scale experiment](docs/raddle-scale.md) indexes

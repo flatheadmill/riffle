@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use super::declaration::{declare, Fields};
-use super::protocol::{PREFIX, RECEIPT};
-use super::{support, Cursor, Result};
+use super::declaration::{v2, Fields};
+use super::protocol::{declaration_identity, PREFIX, RECEIPT};
+use super::{support, Cursor, Names, Result};
 
 const STREAM: &str = "features.geojsonseq";
 const LEDGER: &str = "batches.jsonl";
@@ -103,6 +103,7 @@ struct Stream<'a> {
     dataset: &'a str,
     declaration: &'a Declaration,
     fields: &'a Fields,
+    names: Names<'a>,
     bounds: Bounds,
     cursor: Cursor,
     byte_end: u64,
@@ -145,7 +146,13 @@ impl Stream<'_> {
                 .map_err(|e| format!("line {line}: {e}"))?;
             let record = self
                 .cursor
-                .record(feature, self.declaration, self.fields, self.dataset)
+                .record(
+                    feature,
+                    self.declaration,
+                    self.fields,
+                    &self.names,
+                    self.dataset,
+                )
                 .map_err(|e| format!("line {line}: {e}"))?;
             if let Some(writer) = writer.as_deref_mut() {
                 writer.add(record)?;
@@ -318,17 +325,13 @@ pub(super) fn build(
         return Err("invalid conversion policy or dataset".into());
     }
     let input = BufReader::new(File::open(input.join(STREAM))?);
-    let (declaration, fields) = declare()?;
-    let engine = declaration.identity()?;
-    let identity = json!({
-        "dataset": dataset,
-        "manifest_sha256": support::sha256(&manifest),
-        "schema_sha256": engine.schema_sha256,
-        "settings": engine.settings,
-        "spatial": {"field_type":"spatial", "index":"sphere", "extensions":engine.extensions},
-        "bounds": bounds, "writer_memory": WRITER_MEMORY,
-        "builder": support::executable_record()?,
-    });
+    let (declaration, fields) = v2()?;
+    let mut identity = declaration_identity(&declaration)?;
+    identity["dataset"] = json!(dataset);
+    identity["manifest_sha256"] = json!(support::sha256(&manifest));
+    identity["bounds"] = json!(bounds);
+    identity["writer_memory"] = json!(WRITER_MEMORY);
+    identity["builder"] = support::executable_record()?;
     let mut writer = if resume {
         declaration.open_writer(dir, WRITER_MEMORY)
     } else {
@@ -338,7 +341,7 @@ pub(super) fn build(
     .map_err(|error| -> Box<dyn std::error::Error> {
         match error.kind() {
             ErrorKind::IncompatibleSchema => {
-                "unexpected schema, settings or spatial plugin extensions".into()
+                "expected the v2 schema, settings and plugin extensions".into()
             }
             _ => error.into(),
         }
@@ -364,6 +367,7 @@ pub(super) fn build(
         dataset: &dataset,
         declaration: &declaration,
         fields: &fields,
+        names: Names::new(&declaration)?,
         bounds,
         cursor: Cursor::default(),
         byte_end: 0,
