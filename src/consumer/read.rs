@@ -12,8 +12,8 @@ use super::{Declaration, Error, ErrorKind, Field, GeoJson, Result, Segment};
 use crate::fuzzy;
 use crate::query::{QueryParser, QueryPlan};
 
-/// A plugin-checked open. Only the commit payload is available until the
-/// caller admits this generation and supplies its complete declaration.
+/// A plugin-checked open. The payload and segment count are advisory until
+/// the caller admits a snapshot or acquires the maintenance lock.
 pub struct Inspection {
     index: Index,
     meta: IndexMeta,
@@ -33,6 +33,10 @@ impl Inspection {
 
     pub fn payload(&self) -> Option<&str> {
         self.meta.payload.as_deref()
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.meta.segments.len()
     }
 
     /// Check the ordered schema, settings and extension declaration before
@@ -122,6 +126,7 @@ impl Snapshot {
             .segment_readers()
             .iter()
             .map(|reader| Segment {
+                key: reader.segment_id(),
                 id: reader.segment_id().uuid_string(),
                 max_doc: reader.max_doc(),
                 live_docs: reader.num_docs(),

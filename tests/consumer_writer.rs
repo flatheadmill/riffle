@@ -78,7 +78,10 @@ fn abandoned_preparation_cannot_be_published_by_a_later_batch_or_finish() {
     {
         let _abandoned = writer.prepare("discard").unwrap();
     }
-    assert!(writer.prepare("later").is_err());
+    assert_eq!(
+        writer.prepare("later").err().unwrap().to_string(),
+        "unpublished preparation; reopen the writer"
+    );
     assert!(writer.add(schema.record("other").unwrap()).is_err());
     assert!(writer.delete("discard").is_err());
     assert!(writer.collect_garbage().is_err());

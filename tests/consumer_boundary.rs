@@ -3,8 +3,8 @@ use std::error::Error as _;
 use std::ops::Deref;
 
 use riffle::consumer::{
-    inspect, Declaration, Error, ErrorKind, Field, GeoJson, Hit, Inspection, Limits, Prepared,
-    Record, Snapshot, Writer,
+    inspect, Declaration, Error, ErrorKind, Field, GeoJson, Hit, Inspection, Limits, Maintenance,
+    Merges, Prepared, Record, Snapshot, Writer,
 };
 use tantivy::schema::Value as _;
 use tempfile::TempDir;
@@ -30,6 +30,9 @@ fn boundary_types_have_no_engine_conversions_or_deref() {
     assert_not_impl!(Error: From<riffle::query::QueryParserError>);
     assert_not_impl!(Error: From<std::io::Error>);
     assert_not_impl!(Error: From<serde_json::Error>);
+    assert_not_impl!(Maintenance: Deref);
+    assert_not_impl!(Maintenance: AsRef<tantivy::IndexWriter>);
+    assert_not_impl!(Merges<'static>: Deref);
     assert_not_impl!(Writer<'static>: Deref);
     assert_not_impl!(Prepared<'static>: Deref);
     assert_not_impl!(Record<'static>: Deref);

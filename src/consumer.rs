@@ -5,6 +5,7 @@
 //! Handles bind both record admission and hit access to that declaration.
 
 mod declaration;
+mod maintenance;
 mod read;
 mod record;
 mod write;
@@ -12,9 +13,10 @@ mod write;
 use std::fmt;
 
 pub use declaration::{Builder, Declaration, Field, Identity};
+pub use maintenance::{Generation, Maintenance, Merges, Prepared, Segment};
 pub use read::{inspect, Hit, Inspection, Limits, Match, Results, Snapshot};
 pub use record::{GeoJson, Record};
-pub use write::{Generation, Prepared, Segment, Writer};
+pub use write::Writer;
 
 /// Engine sources to retain when recording a workspace lockfile's provenance.
 pub const ENGINE_PACKAGES: &[&str] = &["tantivy", "tantivy-spatial", "tantivy-common"];
