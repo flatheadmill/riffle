@@ -167,9 +167,13 @@ fn group_and_extension_claims_must_agree_before_any_handle_escapes() {
         changed["schema"] = schema.clone();
         changed["persisted_custom_extensions"] = json!(extensions);
         fs::write(path.join("meta.json"), changed.to_string()).unwrap();
-        assert!(inspect(path).is_err());
-        assert!(Maintenance::open(path, 1).is_err());
-        assert!(d.open_writer(path, MEMORY).is_err());
+        for error in [
+            inspect(path).err().unwrap(),
+            Maintenance::open(path, 1).err().unwrap(),
+            d.open_writer(path, MEMORY).err().unwrap(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::IncompatibleSchema, "{error}");
+        }
         assert_eq!(meta(path), changed);
     };
     let mut plain = good["schema"].as_array().unwrap().clone();
@@ -223,7 +227,7 @@ fn component_damage_is_checked_at_the_reader_checksum_and_merge_boundaries() {
             None => fs::remove_file(&file).unwrap(),
         }
         let i = inspect(path).unwrap();
-        assert!(i.snapshot(&d).is_err());
+        assert_eq!(i.snapshot(&d).err().unwrap().kind(), ErrorKind::Storage);
         let mut m = Maintenance::open(path, 1).unwrap();
         match checksum {
             None => assert!(m.damaged_files().is_err()),
@@ -236,7 +240,8 @@ fn component_damage_is_checked_at_the_reader_checksum_and_merge_boundaries() {
             Some(true) => assert!(m.damaged_files().unwrap().is_empty()),
         }
         let sources = m.generation().unwrap().segments;
-        assert!(m.submit(&[&sources]).unwrap().next().unwrap().is_err());
+        let failure = m.submit(&[&sources]).unwrap().next().unwrap().unwrap_err();
+        assert_eq!(failure.kind(), ErrorKind::Storage);
         assert!(m.prepare("late").is_err());
         m.finish().unwrap();
         assert_eq!(meta(path), original);

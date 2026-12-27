@@ -48,7 +48,7 @@ impl Owners {
 
     fn classify(meta: &IndexMeta) -> Result<Self> {
         let rows = raddle::Group::optional_from_schema(&meta.schema)
-            .map_err(Error::engine)?
+            .map_err(ownership_error)?
             .is_some();
         let owners = Self { rows };
         let persisted = &meta.persisted_custom_extensions;
@@ -60,7 +60,7 @@ impl Owners {
             ));
         }
         crate::check_extensions(&owners.extensions().collect(), &required)
-            .map_err(Error::engine)?;
+            .map_err(ownership_error)?;
         Ok(owners)
     }
 
@@ -108,6 +108,12 @@ pub fn inspect(path: impl AsRef<Path>) -> Result<Inspection> {
     loaded.verify_plugins()
 }
 
+// These checks concern only declarations, even when malformed group
+// metadata reaches us as an I/O error. Keep the original diagnostic.
+fn ownership_error(error: tantivy::TantivyError) -> Error {
+    Error::new(ErrorKind::IncompatibleSchema, error)
+}
+
 fn incompatible() -> Error {
     Error::new(
         ErrorKind::IncompatibleSchema,
@@ -134,7 +140,7 @@ impl Inspection {
             self.index.custom_plugins(),
             Some(&self.meta.persisted_custom_extensions),
         )
-        .map_err(Error::engine)?;
+        .map_err(ownership_error)?;
         Ok(self)
     }
 
