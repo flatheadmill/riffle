@@ -641,6 +641,28 @@ fn assert_parser_error(
 }
 
 #[test]
+fn reserved_json_separators_apply_to_default_paths_not_declared_names() {
+    let mut builder = Schema::builder();
+    let tags = builder.add_json_field("tags", STRING);
+    builder.add_text_field("real\0name", STRING);
+    let index = tantivy::Index::create_in_ram(builder.build());
+    let parser = QueryParser::for_index(&index, vec![tags]);
+    parser_queries(&parser, "real\0name:value");
+    for text in ["x\0y:value", "x\u{1}y:value"] {
+        let ast = query_grammar::parse_query(text).unwrap();
+        let error = parser.parse_query(text).unwrap_err();
+        assert!(matches!(error, QueryParserError::UnsupportedQuery(_)));
+        for (query, errors) in [
+            parser.parse_query_lenient(text),
+            parser.build_query_from_user_input_ast_lenient(ast),
+        ] {
+            assert_eq!(errors, std::slice::from_ref(&error));
+            assert!(query.is::<EmptyQuery>());
+        }
+    }
+}
+
+#[test]
 fn test_parser_reports_inner_unknown_field() -> tantivy::Result<()> {
     let fixture = Fixture::new(false)?;
     let parser = QueryParser::for_index(fixture.searcher.index(), Vec::new());

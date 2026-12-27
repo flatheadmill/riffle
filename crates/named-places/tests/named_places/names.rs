@@ -121,6 +121,18 @@ fn exact_label_and_tag_limits_apply_at_ingest_and_during_prefix_replay() {
     );
 }
 
+#[test]
+fn reserved_tag_keys_fail_at_ingest_and_during_prefix_replay() {
+    refused_at_ingest_and_replay(
+        json!({"x\0y":"nul"}),
+        "string map key contains reserved U+0000",
+    );
+    refused_at_ingest_and_replay(
+        json!({"x\u{1}y":"separator"}),
+        "string map key contains reserved U+0001",
+    );
+}
+
 fn refused_at_ingest_and_replay(properties: Value, reason: &str) {
     let root = TempDir::new().unwrap();
     let dir = root.path().join("index");

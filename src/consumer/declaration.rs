@@ -98,6 +98,9 @@ impl Builder {
     }
 
     /// Exact string keys and values, without dotted-key expansion.
+    /// For a map named `tags`, use `tags:value` for the empty key and
+    /// `tags.x\.y:value` for the literal key `x.y`. U+0000 and U+0001
+    /// are reserved in keys and query paths, not in values.
     pub fn string_map(&mut self, name: &str) -> Result<Field<BTreeMap<String, String>>> {
         self.reserve(&[name])?;
         let field = self.schema.add_json_field(name, STRING | STORED);

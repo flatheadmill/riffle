@@ -17,6 +17,17 @@ mod spatial_plugin;
 pub use spatial_input::{geometry_set_from_geojson, OpaqueGeoJson};
 use spatial_plugin::RiffleSpatialPlugin;
 
+// These bytes frame JSON paths in the term dictionary. They are not
+// reserved in values, and an empty key needs neither of them.
+fn reserved_json_char(path: &str) -> Option<&'static str> {
+    use common::json_path_writer::{JSON_END_OF_PATH, JSON_PATH_SEGMENT_SEP};
+    path.bytes().find_map(|byte| match byte {
+        JSON_END_OF_PATH => Some("U+0000 (NUL)"),
+        JSON_PATH_SEGMENT_SEP => Some("U+0001 (path separator)"),
+        _ => None,
+    })
+}
+
 /// Create the spatial segment plugin used by Riffle indexes.
 pub fn spatial_plugin() -> Arc<dyn SegmentPlugin> {
     Arc::new(RiffleSpatialPlugin)

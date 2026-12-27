@@ -597,6 +597,35 @@ impl QueryParser {
     }
 
     fn ordinary_leaf(&self, leaf: ordinary::UserInputLeaf) -> (Node, Vec<QueryParserError>) {
+        use ordinary::UserInputLeaf as Leaf;
+        // Check the parsed path, not the raw query: values may contain
+        // both separators. An embedded NUL would reach Tantivy's assertion
+        // that a newly constructed JSON path has no value bytes yet.
+        let name = match &leaf {
+            Leaf::Literal(literal) => literal.field_name.as_deref(),
+            Leaf::Range { field, .. } | Leaf::Set { field, .. } | Leaf::Regex { field, .. } => {
+                field.as_deref()
+            }
+            Leaf::Exists { field } => Some(field.as_str()),
+            Leaf::All => None,
+        };
+        let reserved = name.and_then(|name| {
+            let code = crate::reserved_json_char(name)?;
+            // A declared field name is not a JSON path. An unresolved
+            // name can itself be the path of a default JSON field.
+            match self.schema.find_field(name) {
+                Some((_, path)) => crate::reserved_json_char(path),
+                None => Some(code),
+            }
+        });
+        if let Some(code) = reserved {
+            return (
+                Node::Omitted,
+                vec![QueryParserError::UnsupportedQuery(format!(
+                    "JSON path contains reserved {code}"
+                ))],
+            );
+        }
         let (query, errors) = self
             .ordinary
             .build_query_from_user_input_ast_lenient(ordinary::UserInputAst::Leaf(Box::new(leaf)));

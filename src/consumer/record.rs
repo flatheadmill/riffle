@@ -84,9 +84,10 @@ impl Record<'_> {
         Ok(())
     }
 
-    /// Never let JSON conversion infer dates or expand dotted keys.
-    /// Each value may contain at most 65,526 UTF-8 bytes, regardless of
-    /// key length. An oversized value rejects the entire map.
+    /// Store exact strings without inferring dates or expanding dots.
+    /// Keys may be empty but cannot contain U+0000 or U+0001. Values
+    /// may contain either character and at most 65,526 UTF-8 bytes.
+    /// An invalid key or oversized value rejects the entire map.
     pub fn string_map(
         &mut self,
         field: &Field<BTreeMap<String, String>>,
@@ -97,6 +98,12 @@ impl Record<'_> {
         let object = values
             .into_iter()
             .map(|(key, value)| {
+                if let Some(code) = crate::reserved_json_char(&key) {
+                    return Err(Error::new(
+                        ErrorKind::InvalidArgument,
+                        format!("string map key contains reserved {code}"),
+                    ));
+                }
                 check_exact("string map value", &value, limit)?;
                 Ok((key, OwnedValue::Str(value)))
             })
