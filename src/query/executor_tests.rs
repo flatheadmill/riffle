@@ -349,37 +349,52 @@ fn test_plan_literals_decode_source_geometry() -> tantivy::Result<()> {
 }
 
 #[test]
-fn test_executor_rejects_old_cells() -> tantivy::Result<()> {
+fn test_old_cells_reject_reload_before_publication() -> tantivy::Result<()> {
     use std::io::Write;
 
-    use tantivy::directory::{CompositeFile, CompositeWrite, Directory};
+    use tantivy::directory::{CompositeWrite, Directory};
     use tantivy::index::SegmentComponent;
     use tantivy::query::AllQuery;
+    use tantivy::ReloadPolicy;
+
     let mut schema = Schema::builder();
     let field = schema.add_custom_field("geometry", "spatial", json!({"index": "sphere"}));
     let index = crate::create_index_in_ram(schema.build())?;
     let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
-    writer.add_document(tantivy::TantivyDocument::new())?;
+    let geometry = json!({"type": "Point", "coordinates": [0,0]});
+    let mut document = tantivy::TantivyDocument::new();
+    document.add_custom(field, &serde_json::to_vec(&geometry)?);
+    writer.add_document(document)?;
     writer.commit()?;
     writer.wait_merging_threads()?;
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
     let segment = index.searchable_segments()?.pop().unwrap();
-    for (extension, bytes) in [
-        ("cells", &[0u8; 12][..]),
-        ("edges", &[][..]),
-        ("docids", &[][..]),
+    let component = SegmentComponent::Custom("cells".into());
+    index
+        .directory()
+        .delete(&segment.relative_path(component.clone()))
+        .unwrap();
+    let mut output = CompositeWrite::wrap(segment.open_write(component)?);
+    output.for_field(field).write_all(&[0; 12])?;
+    output.close()?;
+    assert!(index.validate_checksum()?.is_empty());
+    for error in [
+        reader.reload().unwrap_err(),
+        index.reader().err().expect("old cells"),
     ] {
-        let component = SegmentComponent::Custom(extension.into());
-        index
-            .directory()
-            .delete(&segment.relative_path(component.clone()))
-            .unwrap();
-        let mut output = CompositeWrite::wrap(segment.open_write(component)?);
-        output.for_field(field).write_all(bytes)?;
-        output.close()?;
+        assert!(
+            error
+                .to_string()
+                .contains("unrecognized spatial cell format"),
+            "{error}"
+        );
     }
-    let geometry = json!({"type": "Point", "coordinates": [0,0]});
+
+    // Even the first query after the failed reload sees the prior bytes.
     let all = || Box::new(PlanNode::Query(Box::new(AllQuery)));
-    let searcher = index.reader()?.searcher();
     for node in [
         PlanNode::Intersects {
             field,
@@ -398,23 +413,14 @@ fn test_executor_rejects_old_cells() -> tantivy::Result<()> {
             inner: all(),
             relation: SpatialRelation::Intersects,
         },
-        PlanNode::Join {
-            field,
-            outer: Box::new(PlanNode::Query(Box::new(tantivy::query::EmptyQuery))),
-            inner: all(),
-            relation: SpatialRelation::Intersects,
-        },
     ] {
-        let error = searcher
-            .search(&SpatialExecutor::new(node), &Count)
-            .unwrap_err();
-        assert!(error.to_string().contains("rebuild"));
+        assert_eq!(
+            reader
+                .searcher()
+                .search(&SpatialExecutor::new(node), &Count)?,
+            1
+        );
     }
-    let file = CompositeFile::open(&segment.open_read(SegmentComponent::Custom("cells".into()))?)?;
-    assert_eq!(
-        file.open_read(field).unwrap().read_bytes()?.as_slice(),
-        &[0; 12]
-    );
     Ok(())
 }
 

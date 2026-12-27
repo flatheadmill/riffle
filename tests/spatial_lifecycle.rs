@@ -127,3 +127,61 @@ fn test_spatial_queries_and_join_after_disk_reopen() -> tantivy::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn required_members_and_edges_checked_before_publication() -> tantivy::Result<()> {
+    use std::io::Write;
+
+    use tantivy::directory::{CompositeWrite, Directory};
+    use tantivy::index::SegmentComponent;
+    use tantivy::ReloadPolicy;
+
+    for (extension, replacement, message) in [
+        ("cells", None, "missing .cells member"),
+        ("edges", None, "missing .edges member"),
+        ("docids", None, "missing .docids member"),
+        (
+            "edges",
+            Some(&[0; 12][..]),
+            "unrecognized spatial edge format",
+        ),
+        ("docids", Some(&[][..]), "missing spatial document ids"),
+    ] {
+        let mut schema = Schema::builder();
+        let id = schema.add_text_field("id", STRING);
+        let field = schema.add_custom_field("shape", "spatial", json!({"index":"plane"}));
+        let index = riffle::create_index_in_ram(schema.build())?;
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000)?;
+        let mut doc = TantivyDocument::new();
+        doc.add_text(id, "first");
+        // Missing directory entries are errors even for a field without values.
+        if replacement.is_some() {
+            doc.add_custom(field, &serde_json::to_vec(&line(0.0))?);
+        }
+        writer.add_document(doc)?;
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+        let segment = index.searchable_segments()?.pop().unwrap();
+        let component = SegmentComponent::Custom(extension.to_owned());
+        index
+            .directory()
+            .delete(&segment.relative_path(component.clone()))
+            .unwrap();
+        let mut file = CompositeWrite::wrap(segment.open_write(component)?);
+        if let Some(bytes) = replacement {
+            file.for_field(field).write_all(bytes)?;
+        }
+        file.close()?;
+        assert!(index.validate_checksum()?.is_empty());
+        let err = reader.reload().unwrap_err();
+        assert!(err.to_string().contains(message), "{extension}: {err}");
+        assert_eq!(reader.searcher().num_docs(), 1);
+        let err = index.reader().err().expect("malformed spatial field");
+        assert!(err.to_string().contains(message), "{extension}: {err}");
+    }
+    Ok(())
+}

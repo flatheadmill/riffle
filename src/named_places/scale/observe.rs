@@ -7,6 +7,7 @@ use std::time::Instant;
 use raddle::{Group, GroupReader};
 use riffle::composition::validate;
 use riffle::query::{PlanNode, QueryParser, SpatialExecutor, SpatialRelation};
+use riffle::spatial::measure::Counts as SpatialCounts;
 use serde_json::{json, Value};
 use tantivy::collector::{Count, DocSetCollector};
 use tantivy::directory::Directory;
@@ -214,6 +215,7 @@ fn sample(
     let mut samples = vec![];
     for _ in 0..repeats {
         let before = usage()?;
+        let spatial = SpatialCounts::now();
         let opens = GroupReader::open_count();
         let validations = GroupReader::validation_count();
         let start = Instant::now();
@@ -224,10 +226,12 @@ fn sample(
         if count != expected {
             return Err("warm query changed count".into());
         }
-        samples.push(json!({"search_ns":elapsed,"opens":opens,
+        samples.push(
+            json!({"search_ns":elapsed,"opens":opens,"spatial":spatial.elapsed(),
                 "validations":GroupReader::validation_count() - validations,
                 "user_us":after.user_us-before.user_us,
-                "sys_us":after.sys_us-before.sys_us}));
+                "sys_us":after.sys_us-before.sys_us}),
+        );
     }
 
     Ok(samples)
@@ -370,6 +374,7 @@ pub(super) fn measure(root: &Path, receipt: &Receipt, after: bool) -> Result<()>
 fn probe(root: &Path, receipt: &Receipt, after: bool) -> Result<Value> {
     let dir = root.join("index");
     let legacy = GroupReader::legacy_open_count();
+    let spatial = SpatialCounts::now();
     // Prime all files, then time full closed-directory validation and a
     // separate checksum pass on the proven active/managed intersection.
     validate(&dir, plugins(false))?;
@@ -379,6 +384,7 @@ fn probe(root: &Path, receipt: &Receipt, after: bool) -> Result<Value> {
     let start = Instant::now();
     let index = open(&dir, receipt, true, after)?;
     let validations = GroupReader::validation_count();
+    let initial = SpatialCounts::now();
     let construction = Instant::now();
     let reader = index
         .reader_builder()
@@ -388,6 +394,8 @@ fn probe(root: &Path, receipt: &Receipt, after: bool) -> Result<Value> {
     let reader_ns = ns(construction);
     let open_ns = ns(start);
     let reader_validations = GroupReader::validation_count() - validations;
+    let reader_spatial = initial.elapsed();
+    let search = SpatialCounts::now();
     let validations = GroupReader::validation_count();
     let files = inventory(&dir, &index)?;
     if after && files != check_previous(root, "merge.json", "before.json")?["after"] {
@@ -405,13 +413,20 @@ fn probe(root: &Path, receipt: &Receipt, after: bool) -> Result<Value> {
         .collect::<Result<Vec<_>>>()?;
     let warm = queries(&searcher, profile()?.1, &receipt.source, REPEATS)?;
     let search_validations = GroupReader::validation_count() - validations;
+    let search_spatial = search.elapsed();
     // Reload even an unchanged index: it constructs a new set of segment readers.
     let validations = GroupReader::validation_count();
+    let before_reload = process()?;
+    let reload = SpatialCounts::now();
     let start = Instant::now();
     reader.reload()?;
     let reload_ns = ns(start);
     let reload_validations = GroupReader::validation_count() - validations;
+    let reload_spatial = reload.elapsed();
     groups(&reader.searcher(), receipt)?;
+    // Cumulative high-water mark while both generations are live, not a
+    // measurement of bytes attributable to either plugin or to reload alone.
+    let overlap = process()?;
     drop(searcher);
     drop(reader);
     drop(index);
@@ -428,6 +443,9 @@ fn probe(root: &Path, receipt: &Receipt, after: bool) -> Result<Value> {
         json!({"raddle_first":true,"checked_keys":checked_keys,"inventory":files,
         "index_open_ns":open_ns,"validation_ns":validation_ns,"checksum_ns":checksum_ns,
         "reader_ns":reader_ns,"reload_ns":reload_ns,
+        "before_reload":before_reload,"overlap":overlap,
+        "spatial":{"reader":reader_spatial,"search":search_spatial,"reload":reload_spatial,
+                   "legacy_total":spatial.elapsed().legacy},
         "reader_validations":reader_validations,"reload_validations":reload_validations,
         "search_validations":search_validations,"legacy_opens":GroupReader::legacy_open_count()-legacy,
         "warm_groups":samples,"warm_queries":warm,"reverse_verified":true,"max_candidates":CAP}),
@@ -445,6 +463,22 @@ pub(super) fn compare(root: &Path, receipt: &Receipt) -> Result<()> {
         || record["legacy_opens"] != 0
     {
         return Err("expected one validation per compacted reader and none during search".into());
+    }
+    let per_reader = json!(SpatialCounts {
+        readers: 1,
+        captures: 3,
+        legacy: 0,
+        decodes: 3
+    });
+    let spatial = &record["spatial"];
+    if spatial["reader"] != per_reader
+        || spatial["reload"] != per_reader
+        || spatial["legacy_total"] != 0
+        || spatial["search"]["readers"] != 0
+        || spatial["search"]["captures"] != 0
+        || spatial["search"]["decodes"] == 0
+    {
+        return Err("expected captured spatial components and per-query composite decoding".into());
     }
     record["after_sha256"] = json!(digest);
     record["executable"] = support::executable_record()?;
@@ -470,9 +504,14 @@ pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
     retired.remove(Path::new("meta.json"));
     let ids = index.searchable_segment_ids()?;
     let before_merge = process()?;
+    let spatial = SpatialCounts::now();
     let start = Instant::now();
     writer.merge(&ids).wait()?;
     let merge_ns = ns(start);
+    let merge_spatial = spatial.elapsed();
+    if merge_spatial.legacy != 0 {
+        return Err("spatial merge reopened a component by name".into());
+    }
     let start = Instant::now();
     let gc = writer.garbage_collect_files().wait()?;
     let collect_ns = ns(start);
@@ -497,7 +536,7 @@ pub(super) fn merge(root: &Path, receipt: &Receipt) -> Result<()> {
         root,
         "merge.json",
         "before.json",
-        json!({"merge_ns":merge_ns,"collect_ns":collect_ns,"before_merge":before_merge,"before_final_validation":before_validation,
+        json!({"merge_ns":merge_ns,"spatial":merge_spatial,"collect_ns":collect_ns,"before_merge":before_merge,"before_final_validation":before_validation,
         "retired":retired.len(),"explicit_gc_deleted":gc.deleted_files.len(),"gc_failures":0,
         "after":inventory(&dir,&merged)?}),
     )

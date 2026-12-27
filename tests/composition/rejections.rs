@@ -3,14 +3,14 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use tantivy::directory::error::OpenReadError;
 use tantivy::directory::{Directory, MmapDirectory, INDEX_WRITER_LOCK};
+use tantivy::index::SegmentComponent;
 use tantivy::schema::Schema;
-use tantivy::TantivyError;
+use tantivy::{ReloadPolicy, TantivyError};
 
 use super::*;
 
-// The same snapshot retains Raddle but still opens spatial files by name.
 #[test]
-fn unqueried_searcher_keeps_only_opted_in_components_after_merge() -> Result<()> {
+fn unqueried_searcher_keeps_both_plugins_after_disk_collection() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path().join("direct");
     compose(
@@ -21,42 +21,80 @@ fn unqueried_searcher_keeps_only_opted_in_components_after_merge() -> Result<()>
         combined(true),
         Layout::Direct,
     )?;
-    let index = open_index_with_plugins(&dir, combined(false))?;
-    fuzzy::register_tokenizers(&index);
-    let old = index.reader()?.searcher();
+    // Independent MmapDirectory, so the registered mappings cannot satisfy
+    // a by-name open in this control. Don't prime either Searcher.
+    let control = Index::open_in_dir(&dir)?.reader()?.searcher();
     let retired = components(&dir);
+    check_collection(open_index_with_plugins(&dir, combined(false))?)?;
+    for path in retired.keys() {
+        assert!(!dir.join(path).exists());
+    }
+    for segment in control.segment_readers() {
+        for ext in ["cells", "edges", "docids"] {
+            match segment.open_read(SegmentComponent::Custom(ext.into())) {
+                Err(OpenReadError::FileDoesNotExist(path)) => {
+                    assert_eq!(path.extension().unwrap(), ext);
+                    assert!(!dir.join(path).exists());
+                }
+                other => panic!("unexpected by-name read: {other:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unqueried_searcher_keeps_both_plugins_after_ram_collection() -> Result<()> {
+    let index = riffle::create_index_in_ram_with_plugins(schema()?, combined(true))?;
+    fuzzy::register_tokenizers(&index);
+    let source = records();
+    let mut writer = writer(&index)?;
+    for ids in [PARKS, RIVERS] {
+        for &id in ids {
+            writer.add_document(document(&index, &source[id])?)?;
+        }
+        writer.commit()?;
+    }
+    writer.wait_merging_threads()?;
+    check_collection(index)
+}
+
+fn check_collection(index: Index) -> Result<()> {
+    fuzzy::register_tokenizers(&index);
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    let old = reader.searcher();
+    assert_eq!(old.segment_readers().len(), 2);
+    // Keep paths, not SegmentMeta handles that would suppress collection.
+    let retired = index.load_metas()?.list_segment_files();
     let mut writer = writer(&index)?;
     writer.merge(&index.searchable_segment_ids()?).wait()?;
     // Deliberately no explicit collection: merge does it before returning.
     writer.wait_merging_threads()?;
-    for path in retired.keys() {
-        assert!(!dir.join(path).exists());
+    for path in retired {
+        assert!(!index.directory().exists(&path)?, "{path:?}");
     }
-    assert_eq!(hits(&old, "*", 2)?.len(), 4);
-    let parks = hits(&old, PARK, 2)?;
-    assert_eq!(parks.len(), PARKS.len());
-    assert!(PARKS.iter().all(|id| parks.contains_key(*id)));
-    let plugin = index
-        .custom_plugins()
-        .iter()
-        .find(|p| p.extensions().contains(&"rpar"))
-        .unwrap();
+    // First use after collection, including PARK, CROSS_QUERY and the mixed JOIN.
+    answers(&old, false)?;
     for segment in old.segment_readers() {
-        assert_eq!(plugin.space_usage(segment)?.len(), 5);
-        for ext in plugin.extensions() {
-            let file =
-                segment.open_read(tantivy::index::SegmentComponent::Custom((*ext).to_owned()))?;
-            assert!(!file.read_bytes()?.is_empty());
+        let mut components = 0;
+        for plugin in index.custom_plugins() {
+            assert_eq!(
+                plugin.space_usage(segment)?.len(),
+                plugin.extensions().len()
+            );
+            for &ext in plugin.extensions() {
+                let file = segment.open_read(SegmentComponent::Custom(ext.into()))?;
+                assert!(!file.read_bytes()?.is_empty());
+                components += 1;
+            }
         }
+        assert_eq!(components, 8);
     }
-    match hits(&old, CROSS_QUERY, 2).unwrap_err() {
-        TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(path)) => {
-            assert_eq!(path.extension().unwrap(), "cells");
-            assert!(!path.exists());
-        }
-        other => panic!("unexpected old snapshot error: {other:?}"),
-    }
-    let fresh = index.reader()?.searcher();
+    reader.reload()?;
+    let fresh = reader.searcher();
     assert_eq!(fresh.segment_readers().len(), 1);
     answers(&fresh, false)
 }
