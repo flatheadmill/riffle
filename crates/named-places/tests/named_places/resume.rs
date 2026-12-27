@@ -191,7 +191,7 @@ fn cursor_is_not_transplantable() {
 }
 
 #[test]
-fn an_exact_delete_cannot_leave_a_valid_tagged_population() {
+fn resume_and_merge_refuse_an_exact_delete_under_a_stale_eof_tag() {
     let root = TempDir::new().unwrap();
     let dir = root.path().join("index");
     stage(root.path(), REPLAY);

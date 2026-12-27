@@ -84,3 +84,92 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Compile-time proofs of the write boundary. Each failing example names
+/// its expected error, beside one passing twin.
+///
+/// Passing twin: prepare, publish, then add.
+/// ```
+/// use riffle::consumer::Declaration;
+/// let dir = tempfile::tempdir().unwrap();
+/// let mut b = Declaration::builder();
+/// b.labels("key", "alias", "terms", "folded").unwrap();
+/// let geo = b.sphere("geometry").unwrap();
+/// let tag = b.text("tag").unwrap();
+/// let schema = b.build().unwrap();
+/// let mut w = schema.create_writer(dir.path(), 15_000_000).unwrap();
+/// let p = w.prepare("x").unwrap();
+/// p.publish().unwrap();
+/// let mut r = schema.record("a").unwrap();
+/// r.text(&tag, "t").unwrap();
+/// r.geojson(&geo, br#"{"type":"Point","coordinates":[0,0]}"#).unwrap();
+/// w.add(r).unwrap();
+/// w.finish().unwrap();
+/// ```
+///
+/// Add while a preparation is alive.
+/// ```compile_fail,E0499
+/// use riffle::consumer::Declaration;
+/// let dir = tempfile::tempdir().unwrap();
+/// let mut b = Declaration::builder();
+/// b.labels("key", "alias", "terms", "folded").unwrap();
+/// let schema = b.build().unwrap();
+/// let mut w = schema.create_writer(dir.path(), 15_000_000).unwrap();
+/// let p = w.prepare("x").unwrap();
+/// w.add(schema.record("a").unwrap()).unwrap();
+/// p.publish().unwrap();
+/// ```
+///
+/// A plain commit.
+/// ```compile_fail,E0599
+/// use riffle::consumer::Declaration;
+/// let dir = tempfile::tempdir().unwrap();
+/// let mut b = Declaration::builder();
+/// b.labels("key", "alias", "terms", "folded").unwrap();
+/// let schema = b.build().unwrap();
+/// let mut w = schema.create_writer(dir.path(), 15_000_000).unwrap();
+/// w.commit().unwrap();
+/// ```
+///
+/// Use after finish.
+/// ```compile_fail,E0382
+/// use riffle::consumer::Declaration;
+/// let dir = tempfile::tempdir().unwrap();
+/// let mut b = Declaration::builder();
+/// b.labels("key", "alias", "terms", "folded").unwrap();
+/// let schema = b.build().unwrap();
+/// let mut w = schema.create_writer(dir.path(), 15_000_000).unwrap();
+/// w.finish().unwrap();
+/// w.prepare("late").unwrap();
+/// ```
+///
+/// A spatial handle is write only.
+/// ```compile_fail,E0308
+/// use riffle::consumer::{Declaration, Field, GeoJson, Hit};
+/// fn read(hit: &Hit, geo: &Field<GeoJson>) { let _ = hit.bytes(geo); }
+/// ```
+///
+/// A record cannot outlive its declaration.
+/// ```compile_fail,E0597
+/// use riffle::consumer::Declaration;
+/// let record = {
+///     let mut b = Declaration::builder();
+///     b.labels("key", "alias", "terms", "folded").unwrap();
+///     let schema = b.build().unwrap();
+///     schema.record("a").unwrap()
+/// };
+/// drop(record);
+/// ```
+///
+/// The engine writer underneath is not reachable.
+/// ```compile_fail,E0599
+/// use riffle::consumer::Declaration;
+/// let dir = tempfile::tempdir().unwrap();
+/// let mut b = Declaration::builder();
+/// b.labels("key", "alias", "terms", "folded").unwrap();
+/// let schema = b.build().unwrap();
+/// let w = schema.create_writer(dir.path(), 15_000_000).unwrap();
+/// w.merge(&[]);
+/// ```
+#[doc(hidden)]
+pub mod boundary_proofs {}

@@ -130,7 +130,8 @@ impl Snapshot {
             .collect()
     }
 
-    /// Require the field's registered spatial owner on every segment.
+    /// Assert that every segment already retains a reader for this spatial field.
+    /// This does not reopen or revalidate the underlying files.
     pub fn verify_spatial(&self, field: &Field<GeoJson>) -> Result<()> {
         let field = field.resolve(&self.owner)?;
         for reader in self.searcher.segment_readers() {
@@ -140,7 +141,7 @@ impl Snapshot {
     }
 
     /// Exact term lookup for a numeric checkpoint. Check the cardinality
-    /// before fetching even one stored row. Results have no ranking.
+    /// before fetching even one stored row. Results are unordered.
     pub fn exact_unsigned(&self, field: &Field<u64>, value: u64) -> Result<Results<'_>> {
         let term = Term::from_field_u64(field.resolve(&self.owner)?, value);
         let query = TermQuery::new(term, IndexRecordOption::Basic);
