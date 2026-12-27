@@ -19,5 +19,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
-# Transitional: merge, its seal fixture and the low-level fuzzy tests only.
-tantivy = { workspace = true }

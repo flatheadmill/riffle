@@ -8,10 +8,11 @@ example. Old indexes need rebuilding.
 
 The [Named Places package](../crates/named-places/Cargo.toml) builds both
 `named-places` and its sibling `merge`. It is a default workspace member, so
-the root commands below still work. The package still uses Tantivy directly.
-Its checkpoints bind the builder to the workspace `Cargo.lock`. Finish any
-interrupted ingest or sealed merge with the binaries that started it, not
-a rebuild of the new package.
+the root commands below still work. The package reaches the engine only through
+`riffle::consumer`; it has no direct backend dependency. Its checkpoints bind
+the builder to the workspace `Cargo.lock`. Finish any interrupted ingest or
+sealed merge with the binaries that started it, not a rebuild of the new
+package.
 
 ## Quickstart
 

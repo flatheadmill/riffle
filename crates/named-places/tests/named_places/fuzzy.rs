@@ -1,10 +1,5 @@
-use riffle::fuzzy::{self, Fields, MAX_QUERY_TOKENS, MAX_TOKEN_BYTES};
-use riffle::query::{QueryParser, QueryPlan};
-use riffle::query_grammar::{self, UserInputAst};
-use tantivy::collector::{Count, DocSetCollector, TopDocs};
-use tantivy::indexer::NoMergePolicy;
-use tantivy::query::Query;
-use tantivy::{Index, IndexWriter, Searcher};
+//! Public language, lexical evidence and live thresholds through the CLI.
+use riffle::consumer::inspect;
 
 use super::*;
 
@@ -44,167 +39,109 @@ pub(super) fn remaining_witnesses(dir: &Path, live: usize, joined: usize) {
     }
 }
 
-fn replay() -> (TempDir, Index) {
+fn replay() -> (TempDir, std::path::PathBuf) {
     let root = TempDir::new().unwrap();
     stage(root.path(), REPLAY);
     let dir = root.path().join("index");
     records(build(&dir, &["--batch-size", "2"]));
-    let index = riffle::open_opaque_index(dir).unwrap();
-    fuzzy::register_tokenizers(&index);
-    (root, index)
+    (root, dir)
 }
 
-fn parser(index: &Index, cap: usize) -> QueryParser {
-    let field = |name| index.schema().get_field(name).unwrap();
-    let fields = Fields {
-        canonical: field("name_text"),
-        folded: field("name_folded"),
-        stored: field("label"),
-        identity: field("source_id"),
-    };
-    let mut parser = QueryParser::for_index(index, vec![fields.canonical]);
-    parser.register_fuzzy(fields, cap).unwrap();
-    parser
+fn refuse(dir: &Path, query: &str, message: &str) {
+    refusal(dir, query, &[], message);
 }
 
-fn routes(parser: &QueryParser, text: &str) -> Vec<Box<dyn Query>> {
-    let ast = query_grammar::parse_query(text).unwrap();
-    let (recovered, errors) = query_grammar::parse_query_lenient(text);
-    assert!(errors.is_empty(), "{text}: {errors:?}");
-    assert_eq!(ast, recovered);
-    let (lenient, errors) = parser.parse_query_lenient(text);
-    assert!(errors.is_empty(), "{text}: {errors:?}");
-    let (lenient_ast, errors) = parser.build_query_from_user_input_ast_lenient(recovered);
-    assert!(errors.is_empty(), "{errors:?}");
-    vec![
-        parser.parse_query(text).unwrap(),
-        parser.build_query_from_user_input_ast(ast.clone()).unwrap(),
-        parser.parse_plan(text).unwrap().into_query(),
-        parser
-            .build_plan_from_user_input_ast(ast)
-            .unwrap()
-            .into_query(),
-        lenient,
-        lenient_ast,
-    ]
-}
-
-fn membership(parser: &QueryParser, s: &Searcher, text: &str, expected: usize) {
-    for query in routes(parser, text) {
-        assert_eq!(s.search(&*query, &Count).unwrap(), expected, "{text}");
-        assert_eq!(
-            s.search(&*query, &DocSetCollector).unwrap().len(),
-            expected,
-            "{text}"
-        );
+fn refusal(dir: &Path, query: &str, bounds: &[&str], message: &str) {
+    for options in [&[][..], &["--count"][..]] {
+        let mut args = vec!["--query", query];
+        args.extend_from_slice(bounds);
+        args.extend_from_slice(options);
+        let output = run(dir, "search", &args);
+        assert_eq!(output.status.code(), Some(1), "{query}: {output:?}");
+        failure(output, message);
     }
-}
-
-fn overflow(parser: &QueryParser, s: &Searcher, text: &str, expected: usize) {
-    for query in routes(parser, text) {
-        for error in [
-            s.search(&*query, &Count).unwrap_err(),
-            s.search(&*query, &DocSetCollector).unwrap_err(),
-        ] {
-            let message = error.to_string();
-            assert!(
-                message.contains(&format!("{expected} candidates")),
-                "{text}: {message}"
-            );
-            if text.contains("$query") {
-                assert!(message.contains("$query"), "{message}");
-            }
-        }
-    }
-}
-
-fn invalid(parser: &QueryParser, s: &Searcher, text: &str) {
-    assert!(parser.parse_query(text).is_err(), "{text}");
-    assert!(parser.parse_plan(text).is_err(), "{text}");
-    let (q, errors) = parser.parse_query_lenient(text);
-    assert!(!errors.is_empty(), "{text}: {q:?}");
-    assert_eq!(s.search(&*q, &Count).unwrap(), 0, "{text}");
-    let (ast, _) = query_grammar::parse_query_lenient(text);
-    assert!(
-        parser.build_query_from_user_input_ast(ast.clone()).is_err(),
-        "{text}: {ast:?}"
-    );
-    assert!(parser.build_plan_from_user_input_ast(ast.clone()).is_err());
-    let (q, errors) = parser.build_query_from_user_input_ast_lenient(ast);
-    assert!(!errors.is_empty(), "{text}");
-    assert_eq!(s.search(&*q, &Count).unwrap(), 0, "{text}");
 }
 
 #[test]
-fn placement_is_checked_before_rewriting_or_recovery() {
-    let (_root, index) = replay();
-    let s = index.reader().unwrap().searcher();
-    let mut p = parser(&index, 2);
-    for bad in [
-        r#"$fuzzy("Park")"#,
-        r#"name:$fuzzy("Park")"#,
-        r#"label:$unknown("Park")"#,
-        r#"label:$fuzzy ("Park")"#,
-        "label:$fuzzy()",
-        "label:$fuzzy(Park)",
-        r#"label:$fuzzy("Park", 2)"#,
-        r#"label:$fuzzy("...")"#,
-        r#"label:$fuzzy("Park""#,
-        r#"label:($fuzzy("Park"))"#,
-        r#"name:(label:$fuzzy("Park"))"#,
-        r#"shape:line OR label:$fuzzy("Park")"#,
-        r#"population:[* TO *] OR label:$fuzzy("Park")"#,
-        r#"shape:polygon AND -label:$fuzzy("Park")"#,
-        r#"NOT NOT label:$fuzzy("Park")"#,
-        r#"label:$fuzzy("Park")^1"#,
-        r#"(label:$fuzzy("Park") AND shape:polygon)^2"#,
-        r#"label:$fuzzy("Park") AND label:$fuzzy("Park")"#,
-        r#"+label:$fuzzy("Park") shape:polygon"#,
-        r#"label:$fuzzy("Park") -shape:point"#,
-        r#"shape:line AND tags.waterway:river label:$fuzzy("Park")"#,
-        r#"shape:line AND missing:x AND label:$fuzzy("Park")"#,
+fn placement_refusals_reach_ranked_and_count_paths() {
+    let (_root, dir) = replay();
+    for (bad, reason) in [
+        (r#"$fuzzy("Park")"#, "UnsupportedQuery"),
+        (r#"name:$fuzzy("Park")"#, "UnsupportedQuery"),
+        (r#"label:$unknown("Park")"#, "SyntaxError"),
+        (r#"label:$fuzzy ("Park")"#, "SyntaxError"),
+        ("label:$fuzzy()", "SyntaxError"),
+        ("label:$fuzzy(Park)", "SyntaxError"),
+        (r#"label:$fuzzy("Park", 2)"#, "SyntaxError"),
+        (r#"label:$fuzzy("...")"#, "UnsupportedQuery"),
+        (r#"label:$fuzzy("Park""#, "SyntaxError"),
+        (r#"label:($fuzzy("Park"))"#, "UnsupportedQuery"),
+        (r#"name:(label:$fuzzy("Park"))"#, "UnsupportedQuery"),
+        (r#"shape:line OR label:$fuzzy("Park")"#, "UnsupportedQuery"),
+        (
+            r#"population:[* TO *] OR label:$fuzzy("Park")"#,
+            "UnsupportedQuery",
+        ),
+        (
+            r#"shape:polygon AND -label:$fuzzy("Park")"#,
+            "UnsupportedQuery",
+        ),
+        (r#"NOT NOT label:$fuzzy("Park")"#, "UnsupportedQuery"),
+        (r#"label:$fuzzy("Park")^1"#, "UnsupportedQuery"),
+        (
+            r#"(label:$fuzzy("Park") AND shape:polygon)^2"#,
+            "UnsupportedQuery",
+        ),
+        (
+            r#"label:$fuzzy("Park") AND label:$fuzzy("Park")"#,
+            "UnsupportedQuery",
+        ),
+        (r#"+label:$fuzzy("Park") shape:polygon"#, "UnsupportedQuery"),
+        (r#"label:$fuzzy("Park") -shape:point"#, "UnsupportedQuery"),
+        (
+            r#"shape:line AND tags.waterway:river label:$fuzzy("Park")"#,
+            "UnsupportedQuery",
+        ),
+        (
+            r#"shape:line AND missing:x AND label:$fuzzy("Park")"#,
+            "FieldDoesNotExist",
+        ),
     ] {
-        invalid(&p, &s, bad);
-        invalid(&p, &s, &format!("{PARKS} AND -{}", join(bad)));
+        refuse(&dir, bad, reason);
+        refuse(&dir, &format!("{PARKS} AND -{}", join(bad)), reason);
     }
-    invalid(&p, &s, "shape:polygon ) AND -label:$fuzzy(bad)");
-    invalid(&p, &s, &format!("{PARK} shape:polygon"));
-    p.set_conjunction_by_default();
-    membership(&p, &s, &format!("{PARK} shape:polygon"), 2);
-    membership(
-        &p,
-        &s,
-        &format!("({PARK}) AND (shape:polygon OR shape:line)"),
-        2,
+    let optional = format!("shape:polygon OR {PARK}");
+    let reason = "optional clauses are unsupported here; use AND or +";
+    refuse(&dir, &optional, &format!("root.$fuzzy: {reason}"));
+    refuse(
+        &dir,
+        &format!("{PARKS} AND -{}", join(&optional)),
+        &format!("root[2].geometry.$query.$fuzzy: {reason}"),
     );
-    membership(
-        &p,
-        &s,
-        &format!("{PARK} AND -representation_id:a1140129908"),
-        1,
+    refuse(
+        &dir,
+        "shape:polygon ) AND -label:$fuzzy(bad)",
+        "SyntaxError",
     );
-    let mut unregistered = QueryParser::for_index(&index, vec![]);
-    let field = |name| index.schema().get_field(name).unwrap();
-    let fields = Fields {
-        canonical: field("name_text"),
-        folded: field("name_folded"),
-        stored: field("label"),
-        identity: field("source_id"),
-    };
-    assert!(unregistered.register_fuzzy(fields, 0).is_err());
-    assert!(unregistered
-        .register_fuzzy(
-            Fields {
-                folded: fields.canonical,
-                ..fields
-            },
-            1
+    refuse(&dir, &format!("{PARK} shape:polygon"), "UnsupportedQuery");
+    assert_eq!(
+        search(
+            &dir,
+            &format!("({PARK}) AND (shape:polygon OR shape:line)"),
+            &[]
         )
-        .is_err());
-    unregistered.set_field_fuzzy(fields.stored, false, 1, true);
-    invalid(&unregistered, &s, PARK);
-    let ast = UserInputAst::and(vec![query_grammar::parse_query(PARK).unwrap(); 2]);
-    assert!(p.build_plan_from_user_input_ast(ast).is_err());
+        .len(),
+        2
+    );
+    assert_eq!(
+        search(
+            &dir,
+            &format!("{PARK} AND -representation_id:a1140129908"),
+            &[]
+        )
+        .len(),
+        1
+    );
 }
 
 #[test]
@@ -218,145 +155,73 @@ fn query_token_limits_and_single_alias_verification() {
     ];
     stage(root.path(), &rows.join("\n"));
     records(build(&dir, &["--batch-size", "1"]));
-    let index = riffle::open_opaque_index(&dir).unwrap();
-    fuzzy::register_tokenizers(&index);
-    let s = index.reader().unwrap().searcher();
-    let p = parser(&index, 2);
     let call = |text: &str| format!(r#"label:$fuzzy("{text}")"#);
-    for input in ["a".repeat(MAX_TOKEN_BYTES), "a ".repeat(MAX_QUERY_TOKENS)] {
-        p.parse_plan(&call(&input)).unwrap();
+    for input in ["a".repeat(255), "a ".repeat(32)] {
+        assert!(search(&dir, &call(&input), &[]).is_empty());
     }
-    for input in [
-        "a ".repeat(MAX_QUERY_TOKENS + 1),
-        format!("{} Park", "a".repeat(MAX_TOKEN_BYTES + 1)),
-        "é".repeat(128),
-    ] {
-        invalid(&p, &s, &call(&input));
+    refuse(
+        &dir,
+        &call(&"a ".repeat(33)),
+        "$fuzzy accepts at most 32 tokens",
+    );
+    for input in [format!("{} Park", "a".repeat(256)), "é".repeat(128)] {
+        refuse(&dir, &call(&input), "$fuzzy token exceeds 255 bytes");
     }
     let mixed = call("North Street");
-    membership(&p, &s, &mixed, 0);
-    overflow(&parser(&index, 1), &s, &mixed, 2);
-    let QueryPlan::Fuzzy(plan) = p.parse_plan(&mixed).unwrap() else {
-        panic!()
-    };
-    let ranked = plan.search(&s, 1).unwrap();
-    assert_eq!(ranked.candidates, 2);
-    assert!(ranked.hits.is_empty());
-    membership(&p, &s, &call("St Pual"), 1);
-    membership(&p, &s, &call("Stt Pual"), 1);
-    membership(&p, &s, &call("Sp Paul"), 0);
-    let st = p.parse_query(&call("St Paul")).unwrap();
-    assert!(s
-        .search(&*st, &TopDocs::with_limit(1).order_by_score())
-        .unwrap_err()
-        .to_string()
-        .contains("unscored"));
+    assert!(search(&dir, &mixed, &[]).is_empty());
+    refusal(
+        &dir,
+        &mixed,
+        &["--max-candidates", "1"],
+        "root.label:$fuzzy: query has 2 candidates",
+    );
+    for (input, hits) in [("St Pual", 1), ("Stt Pual", 1), ("Sp Paul", 0)] {
+        assert_eq!(search(&dir, &call(input), &[]).len(), hits);
+    }
     let alias = search(&dir, &call("Ile Verte"), &[]);
     assert_eq!(alias[0]["match"]["folded"], true);
     assert_eq!(alias[0]["match"]["label"], "Île Verte");
 }
 
 #[test]
-fn independent_scope_bounds_and_unscored_membership() {
-    let (_root, index) = replay();
-    let s = index.reader().unwrap().searcher();
-    assert_eq!(s.segment_readers().len(), 3);
-    let one = parser(&index, 1);
-    let two = parser(&index, 2);
+fn candidate_refusals_identify_the_overflowing_scope() {
+    let (_root, dir) = replay();
     let both = format!("{PARKS} AND\n{PARK} AND\n{}", join(RIVER));
     let outer = JAMES.replace(r#"name:"Riverside Park""#, PARK);
-    membership(&one, &s, &outer, 1);
-    overflow(&one, &s, PARK, 2);
-    membership(&two, &s, &both, 1);
-    for text in [
-        &both,
-        &format!("{PARKS} AND -{}", join(RIVER)),
-        &format!("name:impossible AND {}", join(RIVER)),
-        &format!("* OR {}", join(RIVER)),
+    assert_eq!(search(&dir, &outer, &["--max-candidates", "1"]).len(), 1);
+    for (query, path) in [
+        (PARK.to_owned(), "root"),
+        (both.clone(), "root[3].geometry.$query"),
+        (
+            format!("{PARKS} AND -{}", join(RIVER)),
+            "root[2].geometry.$query",
+        ),
+        (
+            format!("name:impossible AND {}", join(RIVER)),
+            "root[1].geometry.$query",
+        ),
+        (format!("* OR {}", join(RIVER)), "root[1].geometry.$query"),
     ] {
-        overflow(&one, &s, text, 2);
+        refusal(&dir, &query, &["--max-candidates","1"], &format!("{path}.label:$fuzzy: query has 2 candidates; refine it or raise the explicit 1-candidate bound"));
     }
-    membership(&two, &s, &format!("{PARKS} AND -{}", join(RIVER)), 1);
-    let QueryPlan::Fuzzy(plan) = one.parse_plan(&both).unwrap() else {
-        panic!()
-    };
-    assert!(plan
-        .search(&s, 1)
-        .unwrap_err()
-        .to_string()
-        .contains("2 candidates"));
-    let QueryPlan::Fuzzy(plan) = two.parse_plan(&both).unwrap() else {
-        panic!()
-    };
-    let result = plan.search(&s, 1).unwrap();
-    assert_eq!(result.hits[0].source_id, "osm:w570064954");
-    let scored = TopDocs::with_limit(10).order_by_score();
-    for q in routes(&two, &both) {
-        assert!(s
-            .search(&*q, &scored)
-            .unwrap_err()
-            .to_string()
-            .contains("unscored"));
-    }
-    // Replacing only the inner population never changes the outer score.
-    let exact = JAMES.replace("shape:polygon", "shape:polygon^2");
-    let inner = exact.replace(r#"name:"James River""#, r#"label:$fuzzy("Jmaes River")"#);
-    let baseline = s
-        .search(&*two.parse_query(&exact).unwrap(), &scored)
-        .unwrap();
-    assert_eq!(baseline.len(), 1);
-    for q in routes(&two, &inner) {
-        assert_eq!(s.search(&*q, &scored).unwrap(), baseline);
-    }
-    let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
-    writer.set_merge_policy(Box::new(NoMergePolicy));
-    for text in [PARK, &inner] {
-        let error = writer
-            .delete_query(two.parse_query(text).unwrap())
-            .unwrap_err();
-        assert!(error.to_string().contains("Searcher"));
-    }
-    writer.commit().unwrap();
-    writer.wait_merging_threads().unwrap();
-    assert_eq!(index.reader().unwrap().searcher().num_docs(), 5);
-}
-
-#[test]
-fn policy_is_applied_inside_each_scope_after_validation() {
-    let (_root, index) = replay();
-    let s = index.reader().unwrap().searcher();
-    let mut p = parser(&index, 1);
-    let both = format!("{PARKS} AND {PARK} AND {}", join(RIVER));
-    overflow(&p, &s, &both, 2);
-    // One tenant owns only one park and one river line.
-    p.set_scope_filter(
-        p.parse_query("representation_id:a1140129908 OR representation_id:w324923313")
-            .unwrap(),
+    let args = ["--max-candidates", "2"];
+    let rows = search(&dir, &both, &args);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["source_id"], "osm:w570064954");
+    assert_eq!(
+        search(&dir, &format!("{PARKS} AND -{}", join(RIVER)), &args).len(),
+        1
     );
-    membership(&p, &s, &both, 1);
-    membership(&p, &s, PARK, 1);
-    membership(&p, &s, RIVER, 1);
-    membership(&p, &s, &join(""), 0);
-    invalid(&p, &s, "-shape:line");
-    invalid(&p, &s, &join("-shape:line"));
-    // With no accessible rivers, nobody else's geometry may witness a match.
-    p.set_scope_filter(
-        parser(&index, 1)
-            .parse_query("representation_id:a1140129908")
-            .unwrap(),
-    );
-    membership(&p, &s, &both, 0);
 }
 
 #[test]
 fn live_thresholds_and_stable_order_across_reload_and_merge() {
-    let (root, index) = replay();
-    let dir = root.path().join("index");
-    let reader = index.reader().unwrap();
-    let before = reader.searcher();
-    let one = parser(&index, 1);
-    let q = one.parse_query(RIVER).unwrap();
-    assert!(before.search(&*q, &Count).is_err());
+    let (_root, dir) = replay();
+    let (schema, _) = declaration::declare().unwrap();
+    let snapshot = || inspect(&dir).unwrap().snapshot(&schema).unwrap();
+    let before = snapshot();
+    assert_eq!(before.segments().len(), 3);
+    assert!(before.count(RIVER, 1).is_err());
     let both = format!("{PARKS} AND {PARK} AND {}", join(RIVER));
     let parks = search(&dir, PARK, &[]);
     assert_eq!(parks, search(&dir, PARKS, FUZZY));
@@ -364,10 +229,10 @@ fn live_thresholds_and_stable_order_across_reload_and_merge() {
     assert_eq!(search(&dir, PARK, &["--limit", "1"]), parks[..1]);
     let park = search(&dir, &both, &["--limit", "1"]);
     delete(&dir, "osm:w324923313");
-    reader.reload().unwrap();
-    assert_eq!(reader.searcher().search(&*q, &Count).unwrap(), 1);
-    assert!(before.search(&*q, &Count).is_err());
-    membership(&one, &reader.searcher(), &both, 1);
+    let current = snapshot();
+    assert_eq!(current.count(RIVER, 1).unwrap(), 1);
+    assert!(before.count(RIVER, 1).is_err());
+    assert_eq!(current.count(&both, 1).unwrap(), 1);
     compact(&dir);
     assert_eq!(parks, search(&dir, PARK, &[]));
     assert_eq!(park, search(&dir, &both, &["--max-candidates", "1"]));

@@ -233,9 +233,11 @@ impl std::error::Error for Error {}
 /// ```
 ///
 /// A public inventory row alone cannot manufacture a merge selection.
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use riffle::consumer::Segment;
-/// let _ = Segment { id: "fake".into(), max_doc: 1, live_docs: 1, deleted_docs: 0 };
+/// fn forge(row: Segment) -> Segment {
+///     Segment { id: "fake".into(), max_doc: 1, live_docs: 1, deleted_docs: 0, ..row }
+/// }
 /// ```
 #[doc(hidden)]
 pub mod boundary_proofs {}
