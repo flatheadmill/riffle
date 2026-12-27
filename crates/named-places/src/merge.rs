@@ -12,10 +12,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use clap::Parser;
-use riffle::open_index;
-use tantivy::index::SegmentId;
-use tantivy::indexer::NoMergePolicy;
-use tantivy::IndexWriter;
+use riffle::consumer::{inspect, Maintenance};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -27,7 +24,7 @@ fn interrupt(at: &str) {
 }
 
 #[derive(Parser)]
-#[command(about = "Merge segments in a tantivy index directory")]
+#[command(about = "Merge segments in a Riffle index directory")]
 pub(crate) struct Args {
     /// Path to an existing index directory.
     #[arg(long)]
@@ -67,22 +64,20 @@ pub(crate) fn run(args: Args, search: &Path) -> Result<()> {
                 .into(),
         );
     }
-    let index = open_index(&args.dir)?;
-    let meta = index.load_metas()?;
-    // Only the generic no-op can return without checking a generation under lock.
-    if meta.segments.len() <= args.target && !meta.payload.as_deref().is_some_and(protocol::tagged)
+    let inspection = inspect(&args.dir)?;
+    // Only the generic no-op may use the unlocked inventory.
+    if inspection.segment_count() <= args.target
+        && !inspection.payload().is_some_and(protocol::tagged)
     {
-        eprintln!("{} segments", meta.segments.len());
+        eprintln!("{} segments", inspection.segment_count());
         return Ok(());
     }
-    drop(meta);
-    let mut writer: IndexWriter =
-        index.writer_with_num_threads(args.threads, args.threads * 15_000_000)?;
-    writer.set_merge_policy(Box::new(NoMergePolicy));
-    let meta = index.load_metas()?;
+    drop(inspection);
+    let mut writer = Maintenance::open(&args.dir, args.threads)?;
+    let meta = writer.generation()?;
     let seal = protocol::require_complete(args.dir.as_ref(), meta.payload.as_deref())?
         .map(|state| {
-            if !index.validate_checksum()?.is_empty() {
+            if !writer.damaged_files()?.is_empty() {
                 return Err("damaged committed index files".into());
             }
             seal::Seal::open(&args, &meta, state, &mut writer, search)
@@ -91,15 +86,13 @@ pub(crate) fn run(args: Args, search: &Path) -> Result<()> {
     drop(meta);
     let mut rounds = 0;
     loop {
-        let meta = index.load_metas()?;
+        let meta = writer.generation()?;
         let layout = seal.as_ref().map(|s| s.layout(&meta)).transpose()?;
-        let segment_ids: Vec<SegmentId> = meta.segments.iter().map(|s| s.id()).collect();
-        drop(meta);
-        let n = segment_ids.len();
+        let n = meta.segments.len();
         eprintln!("{} segments", n);
         if n <= args.target {
             if let Some(seal) = &seal {
-                seal.finish(&index, args.target)?;
+                seal.finish(&writer, args.target)?;
             }
             break;
         }
@@ -107,11 +100,11 @@ pub(crate) fn run(args: Args, search: &Path) -> Result<()> {
             break;
         }
         if rounds == 0 && seal.is_some() {
-            writer.garbage_collect_files().wait()?;
+            writer.collect_garbage()?;
         }
         let start = Instant::now();
         let mut i = 0;
-        let mut merges = Vec::new();
+        let mut groups = Vec::new();
         while i < n {
             let remaining = n - i;
             let group_size = if remaining - 1 == args.segments {
@@ -122,33 +115,38 @@ pub(crate) fn run(args: Args, search: &Path) -> Result<()> {
             if group_size < 2 {
                 break;
             }
-            let group: Vec<SegmentId> = segment_ids[i..i + group_size].to_vec();
+            let group = &meta.segments[i..i + group_size];
             eprintln!("merging {} segments: {:?}", group.len(), group);
-            let merge = writer.merge(&group);
             if seal.is_some() {
-                // Publish one group at a time. No plain commit: it would erase the seal.
-                let merged = merge.wait()?.ok_or("tagged merge lost all documents")?;
-                eprintln!("  -> {}", merged.id().uuid_string());
+                // Publish one group at a time, handing control back between groups.
+                let merged = writer
+                    .submit(&[group])?
+                    .next()
+                    .unwrap()?
+                    .ok_or("tagged merge lost all documents")?;
+                eprintln!("  -> {merged}");
                 #[cfg(test)]
                 interrupt("after-group");
             } else {
-                merges.push(merge);
+                groups.push(group);
             }
             i += group_size;
         }
 
-        for merge in merges {
-            match merge.wait()? {
-                Some(meta) => eprintln!("  -> {}", meta.id().uuid_string()),
-                None => eprintln!("  -> no output"),
+        if seal.is_none() {
+            for result in writer.submit(&groups)? {
+                match result? {
+                    Some(id) => eprintln!("  -> {id}"),
+                    None => eprintln!("  -> no output"),
+                }
             }
         }
 
         if let (Some(seal), Some(input)) = (&seal, layout) {
-            seal.record_round(start, &input, n, &index.load_metas()?)?;
+            seal.record_round(start, &input, n, &writer.generation()?)?;
         }
         rounds += 1;
     }
-    writer.wait_merging_threads()?;
+    writer.finish()?;
     Ok(())
 }

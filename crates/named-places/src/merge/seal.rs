@@ -4,9 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use riffle::consumer::{Generation, Maintenance};
 use serde_json::{json, Value};
-use tantivy::index::IndexMeta;
-use tantivy::{Index, IndexWriter};
 use tempfile::NamedTempFile;
 
 use super::profile::Profile;
@@ -44,17 +43,17 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 // Match the sorted inventory frozen at EOF, not a count of batches or an opstamp.
-fn inventory(meta: &IndexMeta, documents: u64) -> Result<Value> {
+fn inventory(meta: &Generation, documents: u64) -> Result<Value> {
     let mut rows = Vec::new();
     let mut live = 0;
     for segment in &meta.segments {
-        if segment.num_deleted_docs() != 0 {
+        if segment.deleted_docs != 0 {
             return Err("cannot compact a tagged build with deletes".into());
         }
-        live += u64::from(segment.max_doc());
+        live += u64::from(segment.max_doc);
         rows.push(json!({
-            "id": segment.id().uuid_string(), "max_doc":segment.max_doc(),
-            "live_docs":segment.max_doc(), "deleted_docs":0,
+            "id": segment.id, "max_doc":segment.max_doc,
+            "live_docs":segment.live_docs, "deleted_docs":segment.deleted_docs,
         }));
     }
     if live != documents {
@@ -79,9 +78,9 @@ pub(super) struct Seal {
 impl Seal {
     pub(super) fn open(
         args: &Args,
-        meta: &IndexMeta,
+        meta: &Generation,
         state: Value,
-        writer: &mut IndexWriter,
+        writer: &mut Maintenance,
         search: &Path,
     ) -> Result<Self> {
         let dir = PathBuf::from(&args.dir);
@@ -193,11 +192,10 @@ impl Seal {
             return Err("pre-merge evidence belongs to a different build or profile".into());
         }
         if !sealed {
-            let mut prepared = writer.prepare_commit()?;
-            prepared.set_payload(&payload);
+            let prepared = writer.prepare(&payload)?;
             #[cfg(test)]
             super::interrupt("before-seal");
-            prepared.commit()?;
+            prepared.publish()?;
             #[cfg(test)]
             super::interrupt("after-seal");
         }
@@ -214,7 +212,7 @@ impl Seal {
         })
     }
 
-    pub(super) fn layout(&self, meta: &IndexMeta) -> Result<String> {
+    pub(super) fn layout(&self, meta: &Generation) -> Result<String> {
         if meta.payload.as_deref() != Some(&self.payload) {
             return Err("merge did not preserve the sealed payload".into());
         }
@@ -226,7 +224,7 @@ impl Seal {
         start: Instant,
         input: &str,
         count: usize,
-        meta: &IndexMeta,
+        meta: &Generation,
     ) -> Result<()> {
         let receipt = json!({
             "version":1, "seal_sha256":digest(self.payload.as_bytes()),
@@ -240,8 +238,8 @@ impl Seal {
         )
     }
 
-    pub(super) fn finish(&self, index: &Index, target: usize) -> Result<()> {
-        let meta = index.load_metas()?;
+    pub(super) fn finish(&self, writer: &Maintenance, target: usize) -> Result<()> {
+        let meta = writer.generation()?;
         let final_sha = self.layout(&meta)?;
         if meta.segments.len() > target {
             return Err("merge target not reached".into());

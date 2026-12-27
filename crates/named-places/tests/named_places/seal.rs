@@ -1,6 +1,5 @@
 use clap::Parser;
-use tantivy::indexer::NoMergePolicy;
-use tantivy::IndexWriter;
+use riffle::consumer::{inspect, Declaration, Maintenance};
 
 use super::*;
 
@@ -47,6 +46,76 @@ fn merge(dir: &Path, options: &[&str]) -> Output {
 }
 
 #[test]
+fn generic_noop_is_lock_free_and_groups_are_reported_in_submission_order() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    let mut b = Declaration::builder();
+    b.labels("key", "title", "terms", "folded").unwrap();
+    let declaration = b.build().unwrap();
+    let mut writer = declaration.create_writer(dir, 15_000_000).unwrap();
+    for id in ["a", "b", "c", "d", "e"] {
+        writer.add(declaration.record(id).unwrap()).unwrap();
+        writer.prepare("other payload").unwrap().publish().unwrap();
+    }
+    let before = fs::read(dir.join("meta.json")).unwrap();
+    let noop = merge(dir, &["--target", "5"]);
+    assert!(noop.status.success());
+    assert!(noop.stdout.is_empty());
+    assert_eq!(noop.stderr, b"5 segments\n");
+    failure(merge(dir, &["--rounds", "0"]), "lock");
+    assert_eq!(fs::read(dir.join("meta.json")).unwrap(), before);
+    let input = writer.generation().unwrap().segments;
+    writer.finish().unwrap();
+
+    let out = merge(dir, &["--rounds", "1", "--threads", "2"]);
+    assert!(out.status.success(), "{out:?}");
+    let m = Maintenance::open(dir, 1).unwrap();
+    let generation = m.generation().unwrap();
+    let id = |size| {
+        &generation
+            .segments
+            .iter()
+            .find(|s| s.live_docs == size)
+            .unwrap()
+            .id
+    };
+    let expected = format!(
+        "5 segments\nmerging 2 segments: {:?}\nmerging 3 segments: {:?}\n  -> {}\n  -> {}\n2 segments\n",
+        &input[..2], &input[2..], id(2), id(3),
+    );
+    assert_eq!(out.stderr, expected.as_bytes());
+    assert_eq!(generation.payload.as_deref(), Some("other payload"));
+    m.finish().unwrap();
+    records(merge(dir, &[]));
+    let index = inspect(dir).unwrap();
+    assert_eq!(index.payload(), Some("other payload"));
+    assert_eq!(index.segment_count(), 1);
+    assert_eq!(index.snapshot(&declaration).unwrap().num_docs(), 5);
+    assert!(!dir.join("pre-merge.json").exists());
+    assert!(!dir.join("merge-complete.json").exists());
+}
+
+#[test]
+fn tagged_at_target_still_requires_the_lock_and_verification() {
+    let root = TempDir::new().unwrap();
+    let dir = fixture(root.path());
+    let m = Maintenance::open(&dir, 1).unwrap();
+    let before = fs::read(dir.join("meta.json")).unwrap();
+    failure(merge(&dir, &["--target", "5"]), "lock");
+    assert_eq!(fs::read(dir.join("meta.json")).unwrap(), before);
+    assert!(!dir.join("pre-merge.json").exists());
+    m.finish().unwrap();
+    records(merge(&dir, &["--target", "5"]));
+    let endpoint = read(&dir.join("merge-complete.json"));
+    assert_eq!(endpoint["final_segments"], 5);
+    assert_eq!(
+        endpoint["answers"],
+        read(&dir.join("pre-merge.json"))["answers"]
+    );
+    assert!(rounds(&dir).is_empty());
+}
+
+#[test]
 fn interrupted_publication() {
     if let Some(dir) = std::env::var_os("RIFFLE_TEST_MERGE_DIR") {
         let args = driver::Args::parse_from(["merge", "--dir", dir.to_str().unwrap()]);
@@ -83,7 +152,7 @@ fn interrupted_publication() {
         format!("{:x}", Sha256::digest(&evidence))
     );
     assert_eq!(state["eof_payload"], original["payload"]);
-    // Tantivy may reorder equal-sized segments in the metadata-only commit.
+    // The engine may reorder equal-sized segments in the metadata-only commit.
     let inventory = |meta: &Value| {
         let mut rows = meta["segments"].as_array().unwrap().clone();
         rows.sort_by_key(|row| row["segment_id"].to_string());
@@ -184,12 +253,16 @@ fn eof_cannot_adopt_an_already_compacted_layout() {
     let dir = fixture(root.path());
     let old = read(&dir.join("meta.json"));
     {
-        let index = riffle::open_index(&dir).unwrap();
-        let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
-        writer.set_merge_policy(Box::new(NoMergePolicy));
-        let ids = index.searchable_segment_ids().unwrap();
-        writer.merge(&ids[..2]).wait().unwrap();
-        writer.wait_merging_threads().unwrap();
+        let mut writer = Maintenance::open(&dir, 1).unwrap();
+        let inventory = writer.generation().unwrap();
+        let result = writer
+            .submit(&[&inventory.segments[..2]])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(result.is_some());
+        writer.finish().unwrap();
     }
     let current = read(&dir.join("meta.json"));
     assert_eq!(current["payload"], old["payload"]);

@@ -8,12 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 // Files that still call the engine directly. Each must still need its
 // exemption, so this list can only shrink.
-const RESIDUE: &[&str] = &[
-    "src/merge.rs",
-    "src/merge/seal.rs",
-    "tests/named_places/fuzzy.rs",
-    "tests/named_places/seal.rs",
-];
+const RESIDUE: &[&str] = &["tests/named_places/fuzzy.rs"];
 // The lockfile reader filters engine packages by a list the engine owns.
 const LOCKFILE_READER: &str = "src/support.rs";
 
