@@ -7,6 +7,7 @@ use tantivy::schema::Schema;
 use tantivy::{Index, IndexBuilder, SegmentPlugin, TantivyError};
 
 pub mod composition;
+pub mod consumer;
 pub mod fuzzy;
 pub mod query;
 pub mod spatial;
