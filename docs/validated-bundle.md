@@ -76,10 +76,15 @@ output file outside both directories. No original binary is required.
 
 ```sh
 set -eC
-cargo build --release --locked --offline --features raddle-scale --bin named-places
-target/release/named-places raddle-scale compare --input "$INPUT" --dir "$RUN" \
+cargo build --release --locked --offline --features raddle-scale --bin raddle-scale
+target/release/raddle-scale compare --input "$INPUT" --dir "$RUN" \
     > compare.json 2> compare.log
 ```
+
+For the historical revisions measured here and in the [spatial
+comparison](retained-sphere.md), build `--bin named-places` instead and
+use `target/release/named-places raddle-scale compare` with the same flags.
+The split changes the executable, not the archived digests.
 
 `compare` rescans the source, validates the compacted index, checks the
 receipt chain and both saved answer sets, and times only the surviving

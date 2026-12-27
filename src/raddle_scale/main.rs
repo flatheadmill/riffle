@@ -1,13 +1,13 @@
 //! One-shot, historical scale experiment. This is neither a named-places
 //! checkpoint nor a merge seal. All evidence lives outside the index.
-#[path = "scale/observe.rs"]
+mod adapter;
 mod observe;
-#[path = "scale/oracle.rs"]
 mod oracle;
-#[path = "scale/source.rs"]
 mod source;
+#[allow(dead_code)]
+#[path = "../distance_bench/support.rs"]
+mod support;
 #[cfg(test)]
-#[path = "scale/tests.rs"]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,22 +16,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use adapter::{add_fields, Cursor, Feature, Fields, Tags};
+use clap::Parser;
 use raddle::{Child, Group, RaddlePlugin};
+use riffle::fuzzy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use support::Result;
 use tantivy::directory::Directory;
 use tantivy::indexer::NoMergePolicy;
+use tantivy::schema::Schema;
 use tantivy::{Index, IndexSettings, IndexWriter, SegmentPlugin};
-
-use super::{add_fields, fuzzy, support, Cursor, Feature, Fields, Result, Schema};
 
 type Ids = BTreeSet<String>;
 type Population = BTreeMap<String, u32>;
 const WRITER_MEMORY: usize = 128_000_000;
 
-#[derive(clap::Args)]
-pub(super) struct Args {
+/// Replay the historical South Dakota Sphere/Raddle experiment in a separate directory.
+#[derive(Parser)]
+struct Args {
     #[arg(value_enum)]
     phase: Phase,
     /// The retained conversion directory, containing manifest.json.
@@ -80,7 +84,7 @@ fn profile() -> Result<(Schema, Fields)> {
     Ok((builder.build(), fields))
 }
 
-fn tags(group: &Group, properties: &super::Tags) -> Result<Vec<raddle::Row>> {
+fn tags(group: &Group, properties: &Tags) -> Result<Vec<raddle::Row>> {
     let key = group.string_field("key")?;
     let value = group.string_field("value")?;
     let mut tags = Vec::with_capacity(properties.len());
@@ -294,7 +298,11 @@ fn open(dir: &Path, receipt: &Receipt, first: bool, compacted: bool) -> Result<I
     Ok(index)
 }
 
-pub(super) fn run(args: Args) -> Result<()> {
+fn main() -> Result<()> {
+    run(Args::parse())
+}
+
+fn run(args: Args) -> Result<()> {
     let root = &args.dir;
     if matches!(args.phase, Phase::Build) {
         let start = Instant::now();

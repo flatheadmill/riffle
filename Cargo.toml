@@ -51,6 +51,11 @@ path = "src/stats.rs"
 name = "named-places"
 path = "src/named_places.rs"
 
+[[bin]]
+name = "raddle-scale"
+path = "src/raddle_scale/main.rs"
+required-features = ["raddle-scale"]
+
 [[test]]
 name = "predicate"
 path = "tests/predicate.rs"

@@ -3,6 +3,7 @@
 
 use tantivy::collector::DocSetCollector;
 use tantivy::query::AllQuery;
+use tantivy::schema::{OwnedValue, Value as _};
 use tantivy::TantivyDocument;
 
 use super::*;
@@ -11,7 +12,7 @@ const STREAM: &str = "features.geojsonseq";
 
 fn fixture(dir: &Path) -> Result<Vec<u8>> {
     let mut stream = Vec::new();
-    for (i, line) in include_str!("../../../tests/fixtures/riverside.jsonl")
+    for (i, line) in include_str!("../../tests/fixtures/riverside.jsonl")
         .lines()
         .enumerate()
     {
@@ -95,16 +96,17 @@ fn batch_receipt_is_bound_to_the_generation_and_source_answers() -> Result<()> {
         let field = schema.get_field_entry(fields.tags);
         assert_eq!(field.name(), "properties");
         assert!(field.is_stored() && !field.is_indexed());
-        assert!(super::super::schema().0.get_field("properties").is_err());
         let searcher = index.reader()?.searcher();
         let mut maps = BTreeMap::new();
         for address in searcher.search(&AllQuery, &DocSetCollector)? {
             let doc: TantivyDocument = searcher.doc(address)?;
-            let row = super::super::render(&doc, fields, None)?;
-            maps.insert(
-                row["source_id"].as_str().unwrap().to_string(),
-                row["tags"].clone(),
-            );
+            let id = doc
+                .get_first(fields.names.identity)
+                .unwrap()
+                .as_str()
+                .unwrap();
+            let properties = OwnedValue::from(doc.get_first(fields.tags).unwrap());
+            maps.insert(id.to_owned(), serde_json::to_value(properties)?);
         }
         for line in fs::read_to_string(input.join(STREAM))?.lines() {
             let feature: Value = serde_json::from_str(&line[1..])?;
@@ -154,5 +156,44 @@ fn replay_requires_the_exact_saved_query_set() -> Result<()> {
         let err = observe::replay(&root, &receipt).unwrap_err();
         assert_eq!(err.to_string(), "receipt replay query set mismatch");
     }
+    Ok(())
+}
+
+// The sealed replay reads existing segments, so also check what the builder
+// would write. These fingerprints come from the 6971590 pre-split harness.
+#[test]
+fn historical_declaration_and_projection() -> Result<()> {
+    use tantivy::schema::Document;
+    let (schema, fields) = profile()?;
+    let group = Group::from_schema(&schema)?;
+    let input = tempfile::tempdir()?;
+    fixture(input.path())?;
+    let mut file = source::reader(input.path())?;
+    let mut buffer = Vec::new();
+    let mut cursor = Cursor::default();
+    let mut hash = Sha256::new();
+    while source::next(&mut file, &mut buffer)? {
+        let feature = source::parse(&buffer)?;
+        let rows = tags(&group, &feature.properties)?;
+        let mut doc = cursor.document(feature, fields, "fixture")?;
+        group.attach(&mut doc, rows)?;
+        hash.update(doc.to_json(&schema));
+        hash.update(b"\n");
+    }
+    assert_eq!(cursor.line, 5);
+    assert_eq!(
+        support::sha256(&serde_json::to_vec(&schema)?),
+        "7b9617ad075515b0f37692092faca24d6990b8d6bd9b66394f10a6f8918a47e6"
+    );
+    // SHA-256 of the sealed receipt's canonical declaration, also used
+    // together with the historical source by the generation payload.
+    assert_eq!(
+        support::sha256(&serde_json::to_vec(&declaration(&schema)?)?),
+        "86fcc4c28b19033db029c00f451f2df4f74ca85ea7628e250aaac35021f5c4c2"
+    );
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "0c78c42cb65f522d5868be2fa3a1289263f81bb39d150b02f3b2b05e413d5254"
+    );
     Ok(())
 }

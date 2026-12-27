@@ -3,9 +3,6 @@
 mod ingest;
 #[path = "named_places/protocol.rs"]
 mod protocol;
-#[cfg(feature = "raddle-scale")]
-#[path = "named_places/scale.rs"]
-mod scale;
 #[allow(dead_code)]
 #[path = "distance_bench/support.rs"]
 mod support;
@@ -37,9 +34,6 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Replay the historical South Dakota Sphere/Raddle experiment in a separate directory.
-    #[cfg(feature = "raddle-scale")]
-    RaddleScale(scale::Args),
     /// Index the directory produced by scripts/geofabrik.py.
     Build {
         #[arg(long)]
@@ -80,8 +74,6 @@ enum Command {
 
 fn main() -> Result<()> {
     match Args::parse().command {
-        #[cfg(feature = "raddle-scale")]
-        Command::RaddleScale(args) => scale::run(args),
         Command::Build {
             input,
             dir,
@@ -130,16 +122,6 @@ struct Fields {
 }
 
 fn schema() -> (Schema, Fields) {
-    let mut builder = Schema::builder();
-    let fields = add_fields(&mut builder, "tags", STRING | STORED);
-    (builder.build(), fields)
-}
-
-fn add_fields(
-    b: &mut tantivy::schema::SchemaBuilder,
-    json_name: &str,
-    json_options: impl Into<tantivy::schema::JsonObjectOptions>,
-) -> Fields {
     let analyzed = |tokenizer: &str| {
         TextOptions::default().set_indexing_options(
             TextFieldIndexing::default()
@@ -147,7 +129,8 @@ fn add_fields(
                 .set_index_option(IndexRecordOption::WithFreqs),
         )
     };
-    Fields {
+    let mut b = Schema::builder();
+    let fields = Fields {
         dataset: b.add_text_field("dataset", STRING | STORED),
         representation: b.add_text_field("representation_id", STRING | STORED),
         source_type: b.add_text_field("source_type", STRING | STORED),
@@ -156,7 +139,7 @@ fn add_fields(
         ordinal: b.add_u64_field("source_ordinal", INDEXED | STORED),
         export_ordinal: b.add_u64_field("export_ordinal", INDEXED | STORED),
         source_line: b.add_u64_field("source_line", INDEXED | STORED),
-        tags: b.add_json_field(json_name, json_options),
+        tags: b.add_json_field("tags", STRING | STORED),
         name: b.add_text_field("name", STRING | STORED),
         names: FuzzyFields {
             identity: b.add_text_field("source_id", STRING | STORED),
@@ -169,7 +152,8 @@ fn add_fields(
         admin_level: b.add_u64_field("admin_level", INDEXED | STORED),
         stored_geometry: b.add_bytes_field("source_geometry", STORED),
         geometry: b.add_custom_field("geometry", "spatial", json!({"index":"sphere"})),
-    }
+    };
+    (b.build(), fields)
 }
 
 type Tags = BTreeMap<String, String>;

@@ -20,25 +20,29 @@ cargo test --locked --offline --workspace --features raddle-scale
 Use an existing local conversion of that snapshot and a fresh experiment
 directory **outside** the conversion. Allow space for both segment layouts
 at once (at least 2 GB free for this run).
-The opt-in command shares the normal strict document projection, not the
-ordinary build, search, resume or merge protocols. It keeps the map stored
-as `properties` **without** JSON postings. `tags` is a Raddle group with two
-indexed strings. One property is one row. The ordinary quickstart still has
-its original indexed JSON `tags` field.
+
+The standalone `raddle-scale` binary replaces the former `named-places
+raddle-scale` subcommand. It freezes the strict document projection and
+label rules from `6971590`, not the engine. Replay uses the current
+tokenizers, readers and query code. The historical profile stores the map
+as `properties` **without** JSON postings and indexes `tags` as a Raddle
+group with two string fields, one row per property. The ordinary quickstart
+still uses indexed JSON `tags` and has no scale subcommand.
 
 ```sh
 set -e
-cargo build --release --locked --offline --features raddle-scale --bin named-places
+cargo build --release --locked --offline --features raddle-scale --bin raddle-scale
 # Set INPUT to the directory containing manifest.json and features.geojsonseq.
 # Set RUN to an absent path whose parent exists.
 for phase in build before merge after replay; do
-    target/release/named-places raddle-scale "$phase" --input "$INPUT" --dir "$RUN"
+    target/release/raddle-scale "$phase" --input "$INPUT" --dir "$RUN"
 done
 ```
 
-Each command must exit before the next starts. Keep other readers and
-writers out: merge can reclaim lazy plugin files before it returns. Use
-the same executable for the measured phases. This is a one-shot experiment:
+Run each command separately, with no competing readers or writers. Use
+the original build executable for `before`, `merge` and `after`. Only
+`replay` and [`compare`](validated-bundle.md#reproduce) can use a new
+executable on a completed run. This is a one-shot experiment:
 preserve a failed run and restart in a fresh directory, not a partial resume.
 Do not use the spatial-only merge command on this profile.
 
@@ -93,7 +97,7 @@ millimetres in the receipt are rounded estimates, not a precision claim.
 * Within 450 m, the single school row finds 10; separate scopes find 12.
   The extra two are `osm:w172454823` and `osm:w247163397`. The farthest
   inside and nearest outside are approximately 395 m and 497 m.
-* For `Elementray`, the oracle reuses production `labels()` to select source
+* For `Elementray`, the oracle uses the frozen `labels()` to select source
   labels. A separate ASCII single-token edit calculation finds 155 parents.
   The run checks the entire statewide fuzzy ID set. Within 640 m there are
   13: six with `amenity=school`, seven without. Five of the seven have

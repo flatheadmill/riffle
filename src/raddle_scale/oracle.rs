@@ -1,10 +1,10 @@
 //! The I-90 checks use source geometry and properties, not the index.
-//! Label selection reuses production `labels()`; edit distance is independent.
+//! Label selection uses the frozen adapter; edit distance is independent.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::labels;
+use super::adapter::labels;
 use super::{Feature, Ids, Result};
 
 type Point = [f64; 2];
