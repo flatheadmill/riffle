@@ -283,10 +283,11 @@ fn absent(path: &Path) -> Result<()> {
     }
 }
 
-/// Build a new, independent index from closed on-disk candidates. All inputs
-/// must match the caller's schema, settings and plugin declaration. Use the
-/// same factory to [open](crate::open_index_with_plugins) the published path.
-/// Direct copying buffers one complete component at a time.
+/// Build a new, independent index from closed on-disk candidates. Each input
+/// must contain live documents and match the caller's schema, settings and
+/// plugin declaration. Use the same factory to
+/// [open](crate::open_index_with_plugins) the published path. Direct copying
+/// buffers one complete component at a time.
 ///
 /// The parent must exist. The caller must reserve the destination name: the
 /// final rename is not a concurrent no-clobber protocol. Only a validated
@@ -333,12 +334,16 @@ pub fn compose(
         }
         let first = inputs.first().unwrap_or(&input);
         input.check_contract(schema, settings, &first.extensions)?;
+        let population = input.population();
+        if population == 0 {
+            return Err(invalid(format!("{path:?}: no live documents")));
+        }
         for segment in &input.meta.segments {
             if !ids.insert(segment.id()) {
                 return Err(invalid(format!("duplicate segment {:?}", segment.id())));
             }
         }
-        live += input.population();
+        live += population;
         inputs.push(input);
     }
     if live == 0 || (layout == Layout::Rewrite && live >= 1 << 31) {

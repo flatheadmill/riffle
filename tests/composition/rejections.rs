@@ -108,11 +108,14 @@ fn rejected(
 ) {
     let count = || fs::read_dir(target.parent().unwrap()).unwrap().count();
     let before = count();
+    let inputs = || sources.iter().map(|p| snapshot(p)).collect::<Vec<_>>();
+    let original = inputs();
     for layout in [Layout::Direct, Layout::Rewrite] {
         let err = compose(sources, target, schema, settings, combined(false), layout).unwrap_err();
         assert!(err.to_string().contains(reason), "{layout:?}: {err}");
         assert!(!target.join("meta.json").exists());
         assert_eq!(count(), before, "preflight allocated output");
+        assert_eq!(inputs(), original, "{layout:?} changed a source");
     }
 }
 
@@ -190,6 +193,41 @@ fn preflight_checks_the_contract_even_when_all_inputs_agree() -> Result<()> {
     fs::create_dir(&target)?;
     refuse(&sources, "already exists");
     assert!(target.is_dir());
+    Ok(())
+}
+
+#[test]
+fn every_source_must_contribute_live_documents() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let target = root.path().join("target");
+    let parks = root.path().join("parks");
+    build(&parks, PARKS, true)?;
+    let schema = schema()?;
+    for (name, payload) in [("created", None), ("committed", Some("complete"))] {
+        let empty = root.path().join(name);
+        let index = create(&empty, false)?;
+        if let Some(payload) = payload {
+            let mut writer = writer(&index)?;
+            let mut prepared = writer.prepare_commit()?;
+            prepared.set_payload(payload);
+            prepared.commit()?;
+            writer.wait_merging_threads()?;
+        }
+        let meta = index.load_metas()?;
+        assert!(meta.segments.is_empty());
+        assert_eq!(meta.payload.as_deref(), payload);
+        drop(index);
+        validate(&empty, combined(true))?;
+
+        let reason = format!("{:?}: no live documents", empty.canonicalize()?);
+        let refuse = |inputs: &[PathBuf]| rejected(inputs, &target, &schema, &settings(), &reason);
+        refuse(&[parks.clone(), empty.clone()]);
+        refuse(&[empty.clone(), parks.clone()]);
+        refuse(std::slice::from_ref(&empty));
+        assert!(!target.exists());
+        validate(&parks, combined(false))?;
+        validate(&empty, combined(true))?;
+    }
     Ok(())
 }
 

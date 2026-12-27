@@ -34,7 +34,7 @@ fn writer(index: &Index) -> Result<IndexWriter> {
     Ok(writer)
 }
 
-fn build(dir: &Path, ids: &[&str], first: bool) -> Result<()> {
+fn create(dir: &Path, first: bool) -> Result<Index> {
     fs::create_dir(dir)?;
     let schema = schema()?;
     let mut builder = Index::builder().schema(schema.clone()).settings(settings());
@@ -43,6 +43,11 @@ fn build(dir: &Path, ids: &[&str], first: bool) -> Result<()> {
     }
     let index = builder.create_in_dir(dir)?;
     fuzzy::register_tokenizers(&index);
+    Ok(index)
+}
+
+fn build(dir: &Path, ids: &[&str], first: bool) -> Result<()> {
+    let index = create(dir, first)?;
     let source = records();
     let mut writer = writer(&index)?;
     for &id in ids {

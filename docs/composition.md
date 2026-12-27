@@ -34,7 +34,7 @@ deduplicate documents or check application identities.
   rewrites their live documents to one new segment (fewer than 2³¹ documents).
   Use this first on a candidate with deletes, then import the result directly.
 
-Both require unique segment UUIDs, at least one live document overall, and
+Both require unique segment UUIDs, at least one live document per source, and
 writable lock files. Keep closed candidates writable: Tantivy may create a
 missing lock file even on validation. Each source writer lock stays held
 from before open until the operation finishes. No source writer is created.
@@ -49,7 +49,8 @@ sibling. This is not generation management or a crash-recovery protocol.
 
 ## What validation proves
 
-`validate` takes the same nonblocking writer lock. Use a dedicated directory
+`validate` accepts a structurally valid empty index; `compose` does not.
+Both take the same nonblocking writer lock. Use a dedicated directory
 with no retired files or application sidecars. The managed set must be
 exactly `meta.json` and all active built-in and persisted custom components,
 including real delete bitsets. On disk only `.managed.json` and Tantivy's
