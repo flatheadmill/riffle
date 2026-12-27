@@ -50,6 +50,11 @@ DocIds. Intersections and projections reject a different reader instance, even
 when it has the same segment ID. `not_exists` complements projected witnesses in
 the live parent universe, preserving empty-group parents.
 
+`Group::optional_from_schema` returns `None` only if the schema has no Raddle
+field. A malformed declaration or a second group is an error. If a group is
+present, include `RaddlePlugin::EXTENSIONS` when checking the expected set of
+component names against the persisted extensions before registration.
+
 Use `Group::field` to check a requested group name against the schema.
 `string_field` accepts unindexed strings for ingestion;
 `indexed_string_field` requires an indexed string for exact equality, even

@@ -60,6 +60,9 @@ pub struct Plugin {
 }
 
 impl Plugin {
+    /// Component names for checking persisted extensions before constructing a plugin.
+    pub const EXTENSIONS: &'static [&'static str] = &super::format::EXTENSIONS;
+
     /// Validates the one-group schema before an index can persist this plugin's extensions.
     pub fn new(schema: &Schema) -> tantivy::Result<Self> {
         Ok(Self {

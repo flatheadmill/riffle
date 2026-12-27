@@ -59,6 +59,10 @@ impl GroupSchema {
     }
 
     pub fn from_schema(schema: &Schema) -> io::Result<Self> {
+        Self::optional_from_schema(schema)?.ok_or_else(|| invalid("missing raddle schema"))
+    }
+
+    pub fn optional_from_schema(schema: &Schema) -> io::Result<Option<Self>> {
         let mut groups = schema.fields().filter_map(|(field, entry)| {
             if let FieldType::Custom(options) = entry.field_type() {
                 if options.type_name() == TYPE_NAME {
@@ -67,9 +71,9 @@ impl GroupSchema {
             }
             None
         });
-        let (field, name, options) = groups
-            .next()
-            .ok_or_else(|| invalid("missing raddle schema"))?;
+        let Some((field, name, options)) = groups.next() else {
+            return Ok(None);
+        };
         if groups.next().is_some() {
             return Err(invalid("v0 supports exactly one repeated group"));
         }
@@ -103,11 +107,11 @@ impl GroupSchema {
         let identity = serde_json::json!([name, TYPE_NAME, options.params()]);
         let bytes =
             serde_json::to_vec(&canonical(identity)).map_err(|error| invalid(error.to_string()))?;
-        Ok(Self {
+        Ok(Some(Self {
             field,
             fields: params.fields,
             digest: Sha256::digest(bytes).into(),
-        })
+        }))
     }
 
     pub fn ordinal(&self, id: u32) -> io::Result<usize> {

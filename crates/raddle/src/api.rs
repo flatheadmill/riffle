@@ -89,6 +89,12 @@ impl Group {
         })
     }
 
+    /// Like [`Self::from_schema`], but returns `None` if there is no Raddle field.
+    /// A malformed field or a second group is still an error.
+    pub fn optional_from_schema(schema: &Schema) -> tantivy::Result<Option<Self>> {
+        Ok(GroupSchema::optional_from_schema(schema)?.map(|schema| Self { schema }))
+    }
+
     /// The Tantivy field holding this group in the schema it was resolved from.
     pub fn field(&self) -> Field {
         self.schema.field

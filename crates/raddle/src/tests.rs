@@ -28,6 +28,65 @@ fn schema() -> Schema {
     builder.build()
 }
 
+#[test]
+fn optional_group_distinguishes_absence_from_a_valid_declaration() -> tantivy::Result<()> {
+    use tantivy::SegmentPlugin;
+
+    use crate::{Group, RaddlePlugin};
+
+    let mut builder = Schema::builder();
+    builder.add_custom_field("observations", "other", serde_json::json!({}));
+    for absent in [Schema::builder().build(), builder.build()] {
+        assert!(Group::optional_from_schema(&absent)?.is_none());
+        assert!(matches!(
+            Group::from_schema(&absent),
+            Err(tantivy::TantivyError::IoError(e)) if e.to_string() == "missing raddle schema"
+        ));
+        assert!(RaddlePlugin::new(&absent).is_err());
+    }
+
+    let schema = schema();
+    let group = Group::optional_from_schema(&schema)?.unwrap();
+    assert_eq!(group.field(), schema.get_field("observations")?);
+    let mut row = group.row();
+    row.set_str(
+        Group::from_schema(&schema)?.indexed_string_field("crop")?,
+        "red",
+    )?;
+    assert_eq!(
+        RaddlePlugin::new(&schema)?.extensions(),
+        RaddlePlugin::EXTENSIONS
+    );
+    Ok(())
+}
+
+#[test]
+fn optional_group_rejects_malformed_and_duplicate_declarations() {
+    use crate::{Child, Group};
+
+    let rejects = |schema: Schema| {
+        assert!(Group::optional_from_schema(&schema).is_err());
+        assert!(Group::from_schema(&schema).is_err());
+        assert!(Plugin::new(&schema).is_err());
+    };
+    for params in [
+        serde_json::json!({}),
+        serde_json::json!({"version": 1, "fields": []}),
+        serde_json::json!({"version": 0, "fields": [
+            {"id": 1, "name": "year", "kind": "u64", "indexed": true}
+        ]}),
+    ] {
+        let mut builder = Schema::builder();
+        builder.add_custom_field("observations", TYPE_NAME, params);
+        rejects(builder.build());
+    }
+    let mut builder = Schema::builder();
+    for name in ["first", "second"] {
+        Group::add_to_schema(&mut builder, name, [Child::u64(1, "year")]).unwrap();
+    }
+    rejects(builder.build());
+}
+
 fn document(schema: &Schema, id: u64, sort: u64, rows: &InputRows) -> TantivyDocument {
     let mut doc = TantivyDocument::default();
     doc.add_u64(schema.get_field("id").unwrap(), id);

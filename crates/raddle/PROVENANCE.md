@@ -15,3 +15,8 @@ Tests use public segment/directory construction and production UUID generation.
 Old-code golden fixtures identify their source commit and input tuples. Only
 header bytes 56–71 (segment UUID) are normalized for cross-segment comparison;
 each raw header is independently validated against its actual segment first.
+
+The optional schema probe is shared across two plugin revisions. The original
+leaf lineage at Tantivy `37bef7c` intentionally predates the validated bundles
+retained by segment readers on `a6a086c`. Applying the probe alone does not
+change the plugin revision or bring that reader lifecycle to the earlier leaf.
