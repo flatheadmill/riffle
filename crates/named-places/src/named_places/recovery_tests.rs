@@ -84,11 +84,10 @@ fn interrupted_publication() {
             .output()
             .unwrap();
         assert_eq!(child.status.code(), Some(86), "{stop}: {child:?}");
-        let payload = riffle::open_opaque_index(&dir)
+        let payload = consumer::inspect(&dir)
             .unwrap()
-            .load_metas()
-            .unwrap()
-            .payload;
+            .payload()
+            .map(str::to_owned);
         assert!(!dir.join(protocol::RECEIPT).exists());
         let Some(lines) = lines else {
             assert!(payload.is_none());
@@ -133,8 +132,12 @@ fn a_commit_may_include_multiple_memory_flushes() {
     );
     for resume in [false, true] {
         ingest::build(root.path(), &dir, 1000, 33_554_432, resume).unwrap();
-        let index = riffle::open_opaque_index(&dir).unwrap();
-        assert!(index.searchable_segment_ids().unwrap().len() > 1);
+        let (declaration, _) = declare().unwrap();
+        let snapshot = consumer::inspect(&dir)
+            .unwrap()
+            .snapshot(&declaration)
+            .unwrap();
+        assert!(snapshot.segments().len() > 1);
         assert_eq!(
             fs::read_to_string(dir.join("batches.jsonl"))
                 .unwrap()

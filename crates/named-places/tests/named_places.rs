@@ -4,9 +4,10 @@ use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tantivy::indexer::NoMergePolicy;
-use tantivy::{IndexWriter, Term};
 use tempfile::TempDir;
+
+#[path = "../src/named_places/declaration.rs"]
+mod declaration;
 
 fn run(dir: &Path, command: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_named-places"))
@@ -74,8 +75,12 @@ fn compact(dir: &Path) {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let index = riffle::open_opaque_index(dir).unwrap();
-    assert_eq!(index.searchable_segment_ids().unwrap().len(), 1);
+    let (schema, _) = declaration::declare().unwrap();
+    let snapshot = riffle::consumer::inspect(dir)
+        .unwrap()
+        .snapshot(&schema)
+        .unwrap();
+    assert_eq!(snapshot.segments().len(), 1);
 }
 
 fn stage(input: &Path, lines: &str) {
@@ -175,15 +180,16 @@ fn replay_reopens_and_compacts_without_changing_stored_hits() {
     assert_eq!(original, witnesses(&dir));
 }
 
+// Deliberately leave the application namespace on a disposable index.
+// This is not a new ingest checkpoint and cannot be resumed or sealed.
+const DETACHED: &str = "disposable-delete-test";
+
 fn delete(dir: &Path, source: &str) {
-    let index = riffle::open_opaque_index(dir).unwrap();
-    riffle::fuzzy::register_tokenizers(&index);
-    let field = index.schema().get_field("source_id").unwrap();
-    let mut writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
-    writer.set_merge_policy(Box::new(NoMergePolicy));
-    writer.delete_term(Term::from_field_text(field, source));
-    writer.commit().unwrap();
-    writer.wait_merging_threads().unwrap();
+    let (schema, _) = declaration::declare().unwrap();
+    let mut writer = schema.open_writer(dir, 15_000_000).unwrap();
+    writer.delete(source).unwrap();
+    writer.prepare(DETACHED).unwrap().publish().unwrap();
+    writer.finish().unwrap();
 }
 
 fn remove_witnesses(dir: &Path, river_count: usize) {

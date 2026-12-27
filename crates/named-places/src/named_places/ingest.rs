@@ -1,28 +1,24 @@
-//! The only checkpoint is the payload of the committed Tantivy generation.
+//! The only checkpoint is the payload of the committed index generation.
 //! Rebuild derived evidence by running the same splitter without a writer.
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
-use riffle::spatial::SpatialFieldReader;
+use riffle::consumer::{Declaration, ErrorKind, Segment, Writer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tantivy::collector::DocSetCollector;
-use tantivy::indexer::NoMergePolicy;
-use tantivy::query::TermQuery;
-use tantivy::schema::{IndexRecordOption, Value as _};
-use tantivy::{Index, IndexSettings, IndexWriter, Searcher, TantivyDocument, Term};
 use tempfile::NamedTempFile;
 
+use super::declaration::{declare, Fields};
 use super::protocol::{PREFIX, RECEIPT};
-use super::{fuzzy, schema, support, Cursor, Fields, Result};
+use super::{support, Cursor, Result};
 
 const STREAM: &str = "features.geojsonseq";
 const LEDGER: &str = "batches.jsonl";
 #[cfg(not(test))]
 const WRITER_MEMORY: usize = 128_000_000;
-// Exercise Tantivy memory flushes within a logical batch on a small fixture.
+// Exercise memory flushes within a logical batch on a small fixture.
 #[cfg(test)]
 const WRITER_MEMORY: usize = 15_000_000;
 
@@ -89,13 +85,12 @@ impl Checkpoint {
         Ok(saved)
     }
 
-    fn publish(&self, writer: &mut IndexWriter) -> Result<()> {
+    fn publish(&self, writer: &mut Writer<'_>) -> Result<()> {
         let payload = format!("{PREFIX}{}", serde_json::to_string(self)?);
-        let mut prepared = writer.prepare_commit()?;
-        prepared.set_payload(&payload);
+        let prepared = writer.prepare(&payload)?;
         #[cfg(test)]
         interrupt("prepared", self.batch_count);
-        prepared.commit()?;
+        prepared.publish()?;
         #[cfg(test)]
         interrupt("published", self.batch_count);
         Ok(())
@@ -106,7 +101,8 @@ struct Stream<'a> {
     input: BufReader<File>,
     pending: Vec<u8>,
     dataset: &'a str,
-    fields: Fields,
+    declaration: &'a Declaration,
+    fields: &'a Fields,
     bounds: Bounds,
     cursor: Cursor,
     byte_end: u64,
@@ -120,7 +116,7 @@ struct Stream<'a> {
 impl Stream<'_> {
     // Read one batch, retaining the first record of the next batch in pending.
     // Read-ahead never enters the cursor or either digest until admitted.
-    fn next_batch(&mut self, writer: Option<&IndexWriter>) -> Result<Phase> {
+    fn next_batch(&mut self, mut writer: Option<&mut Writer<'_>>) -> Result<Phase> {
         let mut documents = 0;
         let mut bytes = 0;
         let mut batch_hash = Sha256::new();
@@ -147,12 +143,12 @@ impl Stream<'_> {
             }
             let feature = serde_json::from_slice(&self.pending[1..len - 1])
                 .map_err(|e| format!("line {line}: {e}"))?;
-            let doc = self
+            let record = self
                 .cursor
-                .document(feature, self.fields, self.dataset)
+                .record(feature, self.declaration, self.fields, self.dataset)
                 .map_err(|e| format!("line {line}: {e}"))?;
-            if let Some(writer) = writer {
-                writer.add_document(doc)?;
+            if let Some(writer) = writer.as_deref_mut() {
+                writer.add(record)?;
                 #[cfg(test)]
                 interrupt("document", line);
             }
@@ -211,49 +207,55 @@ impl Stream<'_> {
     }
 }
 
-fn verify_index(index: &Index, fields: Fields, cursor: &Cursor, dataset: &str) -> Result<Searcher> {
-    let searcher = index.reader()?.searcher();
-    if searcher.num_docs() != cursor.line {
+fn verify_index(
+    writer: &Writer<'_>,
+    fields: &Fields,
+    cursor: &Cursor,
+    dataset: &str,
+) -> Result<Vec<Segment>> {
+    let snapshot = writer.snapshot()?;
+    if snapshot.num_docs() != cursor.line {
         return Err("committed document count mismatch".into());
     }
-    for segment in searcher.segment_readers() {
-        if segment.num_deleted_docs() != 0 {
-            return Err("cannot resume an index with deletions".into());
-        }
-        // The registered reader checked all three member layouts at construction.
-        SpatialFieldReader::retained(segment, fields.geometry)?;
+    let segments = snapshot.segments();
+    if segments.iter().any(|s| s.deleted_docs != 0) {
+        return Err("cannot resume an index with deletions".into());
     }
+    snapshot.verify_spatial(&fields.geometry)?;
     if cursor.line > 0 {
-        let find = |line| {
-            searcher.search(
-                &TermQuery::new(
-                    Term::from_field_u64(fields.source_line, line),
-                    IndexRecordOption::Basic,
-                ),
-                &DocSetCollector,
-            )
-        };
-        let hits = find(cursor.line)?;
-        if hits.len() != 1 || !find(cursor.line + 1)?.is_empty() {
+        let mut hits = snapshot.exact_unsigned(&fields.source_line, cursor.line)?;
+        if hits.len() != 1
+            || snapshot
+                .exact_unsigned(&fields.source_line, cursor.line + 1)?
+                .len()
+                != 0
+        {
             return Err("index does not end at the committed source line".into());
         }
-        let doc: TantivyDocument = searcher.doc(*hits.iter().next().unwrap())?;
+        let hit = hits
+            .next()
+            .unwrap()
+            .map_err(|error| -> Box<dyn std::error::Error> {
+                match error.kind() {
+                    ErrorKind::MissingIdentity => {
+                        "stored source boundary does not match checkpoint".into()
+                    }
+                    _ => error.into(),
+                }
+            })?;
         let (rank, id) = cursor.entity;
         let kind = ["n", "w", "r"]
             .get(rank as usize)
             .ok_or("invalid checkpoint entity")?;
-        let entity = format!("osm:{kind}{id}");
-        let text = |field| doc.get_first(field).and_then(|value| value.as_str());
-        let number = |field| doc.get_first(field).and_then(|value| value.as_u64());
-        if text(fields.names.identity) != Some(entity.as_str())
-            || text(fields.dataset) != Some(dataset)
-            || number(fields.ordinal) != Some(cursor.ordinal)
-            || number(fields.source_line) != Some(cursor.line)
+        if hit.identity != format!("osm:{kind}{id}")
+            || hit.text(&fields.dataset)? != Some(dataset)
+            || hit.unsigned(&fields.ordinal)? != Some(cursor.ordinal)
+            || hit.unsigned(&fields.source_line)? != Some(cursor.line)
         {
             return Err("stored source boundary does not match checkpoint".into());
         }
     }
-    Ok(searcher)
+    Ok(segments)
 }
 
 fn finish(dir: &Path, ledger: NamedTempFile, receipt: &Value) -> Result<()> {
@@ -316,58 +318,52 @@ pub(super) fn build(
         return Err("invalid conversion policy or dataset".into());
     }
     let input = BufReader::new(File::open(input.join(STREAM))?);
-    let (schema, fields) = schema();
-    let settings = IndexSettings::default();
-    let plugin = riffle::opaque_spatial_plugin();
+    let (declaration, fields) = declare()?;
+    let engine = declaration.identity()?;
     let identity = json!({
         "dataset": dataset,
         "manifest_sha256": support::sha256(&manifest),
-        "schema_sha256": support::sha256(&serde_json::to_vec(&schema)?),
-        "settings": settings,
-        // The pinned tantivy-spatial source in builder.dependencies supplies
-        // the format readers; reject incompatible component headers on reopen.
-        "spatial": {"field_type":"spatial", "index":"sphere", "extensions":plugin.extensions()},
+        "schema_sha256": engine.schema_sha256,
+        "settings": engine.settings,
+        "spatial": {"field_type":"spatial", "index":"sphere", "extensions":engine.extensions},
         "bounds": bounds, "writer_memory": WRITER_MEMORY,
         "builder": support::executable_record()?,
     });
-    let index = if resume {
-        riffle::open_opaque_index(dir)?
+    let mut writer = if resume {
+        declaration.open_writer(dir, WRITER_MEMORY)
     } else {
         fs::create_dir(dir)?;
-        riffle::create_opaque_index(dir, schema.clone())?
-    };
-    fuzzy::register_tokenizers(&index);
-    let mut writer: IndexWriter = index.writer_with_num_threads(1, WRITER_MEMORY)?;
-    writer.set_merge_policy(Box::new(NoMergePolicy));
-
-    // Do not rely on a snapshot read before acquiring the writer lock.
-    let meta = index.load_metas()?;
-    if meta.schema != schema
-        || meta.index_settings != settings
-        || meta.persisted_custom_extensions != plugin.extensions()
-    {
-        return Err("unexpected schema, settings or spatial plugin extensions".into());
+        declaration.create_writer(dir, WRITER_MEMORY)
     }
+    .map_err(|error| -> Box<dyn std::error::Error> {
+        match error.kind() {
+            ErrorKind::IncompatibleSchema => {
+                "unexpected schema, settings or spatial plugin extensions".into()
+            }
+            _ => error.into(),
+        }
+    })?;
+
     let checkpoint = if resume {
-        let saved = Checkpoint::load(meta.payload.as_deref(), &identity)?;
+        let saved = Checkpoint::load(writer.generation()?.payload.as_deref(), &identity)?;
         if saved.phase == Phase::Ingesting && dir.join(RECEIPT).try_exists()? {
             return Err("receipt present during partial ingest".into());
         }
-        let damaged = index.validate_checksum()?;
+        let damaged = writer.damaged_files()?;
         if !damaged.is_empty() {
             return Err(format!("damaged committed index files: {damaged:?}").into());
         }
-        verify_index(&index, fields, &saved.cursor, &dataset)?;
+        verify_index(&writer, &fields, &saved.cursor, &dataset)?;
         Some(saved)
     } else {
         None
     };
-    drop(meta);
     let mut stream = Stream {
         input,
         pending: Vec::new(),
         dataset: &dataset,
-        fields,
+        declaration: &declaration,
+        fields: &fields,
         bounds,
         cursor: Cursor::default(),
         byte_end: 0,
@@ -389,7 +385,7 @@ pub(super) fn build(
         if saved.phase == Phase::Eof {
             complete(&saved)?;
         } else {
-            writer.garbage_collect_files().wait()?;
+            writer.collect_garbage()?;
         }
         saved
     } else {
@@ -398,7 +394,7 @@ pub(super) fn build(
         header
     };
     while state.phase != Phase::Eof {
-        let phase = stream.next_batch(Some(&writer))?;
+        let phase = stream.next_batch(Some(&mut writer))?;
         state = stream.checkpoint(&identity, phase);
         if phase == Phase::Eof {
             complete(&state)?;
@@ -406,13 +402,15 @@ pub(super) fn build(
         state.publish(&mut writer)?;
     }
 
-    let meta = index.load_metas()?;
+    let meta = writer.generation()?;
     if Checkpoint::load(meta.payload.as_deref(), &identity)? != state {
         return Err("unexpected EOF generation".into());
     }
-    let searcher = verify_index(&index, fields, &state.cursor, &dataset)?;
-    let mut segments = support::segments(&searcher);
-    segments.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    let mut segments = verify_index(&writer, &fields, &state.cursor, &dataset)?;
+    segments.sort_by(|a, b| a.id.cmp(&b.id));
+    let segments: Vec<_> = segments.into_iter().map(|s| json!({
+        "id":s.id, "max_doc":s.max_doc, "live_docs":s.live_docs, "deleted_docs":s.deleted_docs,
+    })).collect();
     let totals = json!({
         "dataset": dataset, "committed": state.cursor.line, "labeled": state.cursor.labeled,
         "promotion_failures": state.cursor.promotion_failures, "segments": segments.len(),
@@ -424,9 +422,9 @@ pub(super) fn build(
         "batches_sha256": state.batches_sha256, "segments": segments,
         "eof_payload_sha256": support::sha256(meta.payload.as_deref().unwrap().as_bytes()),
     });
-    // wait_merging_threads consumes the writer and releases its lock.
+    // Keep the writer lock through publication of both derived files.
     finish(dir, stream.ledger, &receipt)?;
-    writer.wait_merging_threads()?;
+    writer.finish()?;
     println!("{totals}");
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Builder provenance and segment inventory for the Named Places checkpoint.
+//! Builder provenance for the Named Places checkpoint.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -6,7 +6,6 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tantivy::Searcher;
 
 pub use super::protocol::digest as sha256;
 
@@ -51,10 +50,10 @@ fn dependency_sources(lock: &str) -> Result<(Vec<Value>, Vec<Value>)> {
     let mut dependencies = Vec::new();
     let mut unused_patches = Vec::new();
     for (unused, fields) in sections {
-        if matches!(
-            fields.get("name").map(String::as_str),
-            Some("tantivy" | "tantivy-spatial" | "tantivy-common")
-        ) {
+        if fields
+            .get("name")
+            .is_some_and(|name| riffle::consumer::ENGINE_PACKAGES.contains(&name.as_str()))
+        {
             let package = json!({
                 "name": fields["name"], "version": fields["version"],
                 "source": fields.get("source").map(String::as_str).unwrap_or("local (no source in lock)"),
@@ -79,19 +78,4 @@ pub fn executable_record() -> Result<Value> {
         "dependencies": dependencies,
         "unused_patches": unused_patches,
     }))
-}
-
-pub fn segments(searcher: &Searcher) -> Vec<Value> {
-    searcher
-        .segment_readers()
-        .iter()
-        .map(|segment| {
-            json!({
-                "id": segment.segment_id().uuid_string(),
-                "max_doc": segment.max_doc(),
-                "live_docs": segment.num_docs(),
-                "deleted_docs": segment.max_doc() - segment.num_docs(),
-            })
-        })
-        .collect()
 }

@@ -1,4 +1,6 @@
 use clap::Parser;
+use tantivy::indexer::NoMergePolicy;
+use tantivy::IndexWriter;
 
 use super::*;
 

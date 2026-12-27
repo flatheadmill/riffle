@@ -13,16 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use riffle::fuzzy::{self, Fields as FuzzyFields, FOLDED_NAME_TOKENIZER, NAME_TOKENIZER};
+use declaration::Fields;
+use riffle::consumer::{Declaration, Record};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use serde_json::value::RawValue;
 use support::Result;
-use tantivy::schema::{
-    Field, IndexRecordOption, OwnedValue, Schema, TextFieldIndexing, TextOptions, INDEXED, STORED,
-    STRING,
-};
-use tantivy::TantivyDocument;
 
 #[derive(Parser)]
 struct Args {
@@ -99,61 +94,6 @@ fn main() -> Result<()> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Fields {
-    dataset: Field,
-    representation: Field,
-    source_type: Field,
-    shape: Field,
-    decision: Field,
-    ordinal: Field,
-    export_ordinal: Field,
-    source_line: Field,
-    tags: Field,
-    name: Field,
-    names: FuzzyFields,
-    route_ref: Field,
-    population: Field,
-    admin_level: Field,
-    stored_geometry: Field,
-    geometry: Field,
-}
-
-fn schema() -> (Schema, Fields) {
-    let analyzed = |tokenizer: &str| {
-        TextOptions::default().set_indexing_options(
-            TextFieldIndexing::default()
-                .set_tokenizer(tokenizer)
-                .set_index_option(IndexRecordOption::WithFreqs),
-        )
-    };
-    let mut b = Schema::builder();
-    let fields = Fields {
-        dataset: b.add_text_field("dataset", STRING | STORED),
-        representation: b.add_text_field("representation_id", STRING | STORED),
-        source_type: b.add_text_field("source_type", STRING | STORED),
-        shape: b.add_text_field("shape", STRING | STORED),
-        decision: b.add_text_field("decision", STRING | STORED),
-        ordinal: b.add_u64_field("source_ordinal", INDEXED | STORED),
-        export_ordinal: b.add_u64_field("export_ordinal", INDEXED | STORED),
-        source_line: b.add_u64_field("source_line", INDEXED | STORED),
-        tags: b.add_json_field("tags", STRING | STORED),
-        name: b.add_text_field("name", STRING | STORED),
-        names: FuzzyFields {
-            identity: b.add_text_field("source_id", STRING | STORED),
-            stored: b.add_text_field("label", STRING | STORED),
-            canonical: b.add_text_field("name_text", analyzed(NAME_TOKENIZER)),
-            folded: b.add_text_field("name_folded", analyzed(FOLDED_NAME_TOKENIZER)),
-        },
-        route_ref: b.add_text_field("route_ref", STRING | STORED),
-        population: b.add_u64_field("population", INDEXED | STORED),
-        admin_level: b.add_u64_field("admin_level", INDEXED | STORED),
-        stored_geometry: b.add_bytes_field("source_geometry", STORED),
-        geometry: b.add_custom_field("geometry", "spatial", json!({"index":"sphere"})),
-    };
-    (b.build(), fields)
-}
-
 type Tags = BTreeMap<String, String>;
 
 #[derive(Serialize)]
@@ -224,12 +164,13 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn document(
+    fn record<'a>(
         &mut self,
         f: Feature<'_>,
-        fields: Fields,
+        declaration: &'a Declaration,
+        fields: &Fields,
         dataset: &str,
-    ) -> Result<TantivyDocument> {
+    ) -> Result<Record<'a>> {
         let source = f.source;
         let tags = f.properties;
         let geometry: Geometry = serde_json::from_str(f.geometry.get())?;
@@ -265,27 +206,24 @@ impl Cursor {
         self.ordinal = source.ordinal;
         self.line += 1;
 
-        let mut doc = TantivyDocument::new();
-        doc.add_text(fields.names.identity, format!("osm:{}", source.entity));
-        doc.add_text(fields.dataset, dataset);
-        doc.add_text(fields.representation, f.id);
-        doc.add_text(fields.source_type, kind);
-        doc.add_text(fields.shape, shape);
-        doc.add_text(fields.decision, source.decision);
-        doc.add_u64(fields.ordinal, self.ordinal);
-        doc.add_u64(fields.export_ordinal, source.export_ordinal);
-        doc.add_u64(fields.source_line, self.line);
-        doc.add_bytes(fields.stored_geometry, f.geometry.get().as_bytes());
-        doc.add_custom(fields.geometry, f.geometry.get().as_bytes());
+        let mut record = declaration.record(&format!("osm:{}", source.entity))?;
+        record.text(&fields.dataset, dataset)?;
+        record.text(&fields.representation, &f.id)?;
+        record.text(&fields.source_type, kind)?;
+        record.text(&fields.shape, shape)?;
+        record.text(&fields.decision, &source.decision)?;
+        record.unsigned(&fields.ordinal, self.ordinal)?;
+        record.unsigned(&fields.export_ordinal, source.export_ordinal)?;
+        record.unsigned(&fields.source_line, self.line)?;
+        record.bytes(&fields.stored_geometry, f.geometry.get().as_bytes())?;
+        record.geojson(&fields.geometry, f.geometry.get().as_bytes())?;
 
         if let Some(name) = tags.get("name") {
-            doc.add_text(fields.name, name);
+            record.text(&fields.name, name)?;
         }
         let mut labeled = false;
         for label in labels(&tags) {
-            doc.add_text(fields.names.stored, label.value);
-            doc.add_text(fields.names.canonical, label.value);
-            doc.add_text(fields.names.folded, label.value);
+            record.label(label.value);
             labeled = true;
         }
         self.labeled += u64::from(labeled);
@@ -296,28 +234,24 @@ impl Cursor {
                 .filter(|v| !v.is_empty())
                 .collect::<BTreeSet<_>>()
             {
-                doc.add_text(fields.route_ref, part);
+                record.text(&fields.route_ref, part)?;
             }
         }
         for (key, field) in [
-            ("population", fields.population),
-            ("admin_level", fields.admin_level),
+            ("population", &fields.population),
+            ("admin_level", &fields.admin_level),
         ] {
             if let Some(raw) = tags.get(key) {
                 match raw.parse::<u64>() {
-                    Ok(n) if raw.bytes().all(|b| b.is_ascii_digit()) => doc.add_u64(field, n),
+                    Ok(n) if raw.bytes().all(|b| b.is_ascii_digit()) => {
+                        record.unsigned(field, n)?
+                    }
                     _ => *self.promotion_failures.entry(key.to_string()).or_default() += 1,
                 }
             }
         }
-        // Do not let JSON conversion infer dates from RFC 3339 strings.
-        doc.add_object(
-            fields.tags,
-            tags.into_iter()
-                .map(|(k, v)| (k, OwnedValue::Str(v)))
-                .collect(),
-        );
-        Ok(doc)
+        record.string_map(&fields.tags, tags)?;
+        Ok(record)
     }
 }
 

@@ -1,7 +1,7 @@
 //! The field order here is part of the persisted corpus identity.
 use std::collections::BTreeMap;
 
-use riffle::consumer::{Declaration, Field, Result};
+use riffle::consumer::{Declaration, Field, GeoJson, Result};
 
 pub struct Fields {
     pub dataset: Field<String>,
@@ -18,9 +18,10 @@ pub struct Fields {
     pub population: Field<u64>,
     pub admin_level: Field<u64>,
     pub stored_geometry: Field<Vec<u8>>,
+    pub geometry: Field<GeoJson>,
 }
 
-// Match the builder's exact on-disk order, including the label family.
+// Build, replay and search all use this exact order.
 pub fn declare() -> Result<(Declaration, Fields)> {
     let mut b = Declaration::builder();
     let dataset = b.text("dataset")?;
@@ -49,7 +50,7 @@ pub fn declare() -> Result<(Declaration, Fields)> {
         population: b.unsigned("population")?,
         admin_level: b.unsigned("admin_level")?,
         stored_geometry: b.bytes("source_geometry")?,
+        geometry: b.sphere("geometry")?,
     };
-    b.sphere("geometry")?;
     Ok((b.build()?, fields))
 }

@@ -2,8 +2,9 @@ use riffle::fuzzy::{self, Fields, MAX_QUERY_TOKENS, MAX_TOKEN_BYTES};
 use riffle::query::{QueryParser, QueryPlan};
 use riffle::query_grammar::{self, UserInputAst};
 use tantivy::collector::{Count, DocSetCollector, TopDocs};
+use tantivy::indexer::NoMergePolicy;
 use tantivy::query::Query;
-use tantivy::{Index, Searcher};
+use tantivy::{Index, IndexWriter, Searcher};
 
 use super::*;
 

@@ -55,9 +55,8 @@ fn resume_replays_only_the_committed_prefix_then_recreates_eof_evidence() {
     let log = dir.join("batches.jsonl");
     fs::write(&log, "garbage").unwrap();
     {
-        let index = riffle::open_opaque_index(&dir).unwrap();
-        riffle::fuzzy::register_tokenizers(&index);
-        let _writer: IndexWriter = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        let (schema, _) = declaration::declare().unwrap();
+        let _writer = schema.open_writer(&dir, 15_000_000).unwrap();
         failure(build(&dir, RESUME), "lock");
     }
     assert_eq!(fs::read(&meta).unwrap(), old);
@@ -98,7 +97,20 @@ fn cursor_is_not_transplantable() {
     partial(root.path(), &dir);
     let path = dir.join("meta.json");
     let original = read(&path);
-    let builder = &checkpoint(&original)["identity"]["builder"];
+    let identity = &checkpoint(&original)["identity"];
+    assert_eq!(
+        identity["schema_sha256"],
+        "4ae36e4473c5c8c61c4db685ea4dc0ab56b6427539eca93a3ef9163afbab03cd"
+    );
+    assert_eq!(
+        identity["settings"],
+        json!({"docstore_blocksize":16384,"docstore_compression":"lz4"})
+    );
+    assert_eq!(
+        identity["spatial"],
+        json!({"field_type":"spatial","index":"sphere","extensions":["cells","edges","docids"]})
+    );
+    let builder = &identity["builder"];
     let hash = |file: &str| format!("{:x}", Sha256::digest(fs::read(file).unwrap()));
     assert_eq!(builder["sha256"], hash(env!("CARGO_BIN_EXE_named-places")));
     let lock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock");
@@ -153,13 +165,13 @@ fn cursor_is_not_transplantable() {
     failure(merge(&dir), "unknown");
     fs::write(&path, original.to_string()).unwrap();
     // Mutate a live spatial file, not just its claimed identity in the payload.
-    let meta = riffle::open_opaque_index(&dir)
+    let (schema, _) = declaration::declare().unwrap();
+    let segments = riffle::consumer::inspect(&dir)
         .unwrap()
-        .load_metas()
-        .unwrap();
-    let component = dir.join(meta.segments[0].relative_path(
-        tantivy::index::SegmentComponent::Custom("cells".to_string()),
-    ));
+        .snapshot(&schema)
+        .unwrap()
+        .segments();
+    let component = dir.join(format!("{}.cells", segments[0].id));
     let good = fs::read(&component).unwrap();
     let mut damaged = good.clone();
     damaged[0] ^= 1;
@@ -176,4 +188,33 @@ fn cursor_is_not_transplantable() {
     let before = witnesses(&dir);
     compact(&dir);
     assert_eq!(witnesses(&dir), before);
+}
+
+#[test]
+fn an_exact_delete_cannot_leave_a_valid_tagged_population() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("index");
+    stage(root.path(), REPLAY);
+    records(build(&dir, LIMITS));
+    let (schema, _) = declaration::declare().unwrap();
+    let mut writer = schema.open_writer(&dir, 15_000_000).unwrap();
+    let eof = writer.generation().unwrap().payload.unwrap();
+    writer.delete("osm:w219666055").unwrap();
+    // Deliberately retain the stale application tag on this disposable
+    // index. Neither resume nor merge may certify the changed population.
+    writer.prepare(&eof).unwrap().publish().unwrap();
+    let view = writer.snapshot().unwrap();
+    assert_eq!(view.num_docs(), 4);
+    assert_eq!(
+        view.segments().iter().map(|s| s.deleted_docs).sum::<u32>(),
+        1
+    );
+    writer.finish().unwrap();
+    failure(build(&dir, RESUME), "committed document count mismatch");
+    failure(merge(&dir), "cannot compact a tagged build with deletes");
+    assert!(!dir.join("pre-merge.json").exists());
+    assert_eq!(
+        riffle::consumer::inspect(&dir).unwrap().payload(),
+        Some(eof.as_str())
+    );
 }

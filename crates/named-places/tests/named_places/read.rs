@@ -5,9 +5,6 @@ use riffle::consumer::{inspect, ErrorKind, Limits};
 
 use super::*;
 
-#[path = "../../src/named_places/declaration.rs"]
-mod declaration;
-
 const ONE: Limits = Limits {
     max_candidates: 2,
     max_results: 2,
@@ -41,6 +38,7 @@ fn declared_reads_bind_fields_and_separate_the_three_limits() {
     let meta = read(&dir.join("meta.json"));
     assert_eq!(index.payload(), meta["payload"].as_str());
     let snapshot = index.snapshot(&schema).unwrap();
+    snapshot.verify_spatial(&fields.geometry).unwrap();
 
     // String order differs from the writer's numeric source order. The
     // exact label outranks the typo despite its lexically later identity.
@@ -179,9 +177,13 @@ fn cold_snapshot_survives_delete_and_retired_spatial_paths() {
         })
         .collect();
     assert_eq!(paths.len(), 9);
-    // A plain commit on this disposable index drops the application tag.
     delete(&dir, "osm:w219666055");
-    assert_eq!(inspect(&dir).unwrap().payload(), None);
+    let detached = inspect(&dir).unwrap();
+    assert!(!detached
+        .payload()
+        .unwrap()
+        .starts_with("riffle.named-places/"));
+    drop(detached);
     compact(&dir);
     assert!(paths.iter().all(|p| !p.exists()));
 
