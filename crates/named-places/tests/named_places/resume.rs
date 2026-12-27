@@ -308,7 +308,7 @@ fn untagged_v1_stays_searchable_and_compactable_but_cannot_gain_rows() {
     let mut writer = schema.create_writer(&dir, 15_000_000).unwrap();
     for id in ["a", "b"] {
         let mut record = schema.record(id).unwrap();
-        record.label("Pine Ridge");
+        record.label("Pine Ridge").unwrap();
         writer.add(record).unwrap();
         writer.prepare(DETACHED).unwrap().publish().unwrap();
     }

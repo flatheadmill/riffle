@@ -103,15 +103,34 @@ fn only_selected_labels_supply_rows_and_only_localized_keys_supply_language() {
 
 #[test]
 fn row_admission_is_identical_at_ingest_and_during_prefix_replay() {
+    refused_at_ingest_and_replay(
+        json!({"name":"\0".repeat(50_000)}),
+        "encoded admission limit",
+    );
+}
+
+#[test]
+fn exact_label_and_tag_limits_apply_at_ingest_and_during_prefix_replay() {
+    refused_at_ingest_and_replay(
+        json!({"alt_name":"x".repeat(65_531)}),
+        "label is 65531 UTF-8 bytes",
+    );
+    refused_at_ingest_and_replay(
+        json!({"note":"x".repeat(65_527)}),
+        "string map value is 65527 UTF-8 bytes",
+    );
+}
+
+fn refused_at_ingest_and_replay(properties: Value, reason: &str) {
     let root = TempDir::new().unwrap();
     let dir = root.path().join("index");
     let args = ["--batch-size", "1"];
     let small = point(1, json!({"name":"kept"}));
-    let large = |n| point(n, json!({"name":"\0".repeat(50_000)}));
+    let large = |n| point(n, properties.clone());
     stage(root.path(), &format!("{small}\n{}", large(2)));
     let output = build(&dir, &args);
     assert!(String::from_utf8_lossy(&output.stderr).contains("line 2:"));
-    failure(output, "encoded admission limit");
+    failure(output, reason);
     let meta = dir.join("meta.json");
     let before = read(&meta);
     assert_eq!(checkpoint(&before)["cursor"]["line"], 1);
@@ -122,7 +141,7 @@ fn row_admission_is_identical_at_ingest_and_during_prefix_replay() {
     .unwrap();
     let replay = build(&dir, &["--batch-size", "1", "--resume"]);
     assert!(String::from_utf8_lossy(&replay.stderr).contains("line 1:"));
-    failure(replay, "encoded admission limit");
+    failure(replay, reason);
     assert_eq!(read(&meta), before);
     assert!(!dir.join("corpus-ingest.json").exists());
 }

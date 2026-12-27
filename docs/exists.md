@@ -88,7 +88,7 @@ let value = names.child("value")?;
 
 let mut record = declaration.record("a")?;
 record.geojson(&geometry, br#"{"type":"Point","coordinates":[0,0]}"#)?;
-record.label("Île Verte");
+record.label("Île Verte")?;
 let mut row = names.row();
 row.text(&language, "fr")?;
 row.text(&value, "Île Verte")?;

@@ -144,15 +144,23 @@ fn stored_values_keep_call_order_and_one_label_reaches_three_fields() {
     let mut r = schema.record("a").unwrap();
     r.bytes(&f.blob, b"z").unwrap();
     r.text(&f.tag, "second").unwrap();
-    r.label("Île Verte");
+    r.label("Île Verte").unwrap();
+    // A refused label must reach neither the stored aliases nor either analyzer.
+    let over = format!("Refused {}", "z".repeat(65_530));
+    assert_eq!(
+        r.label(&over).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
     r.text(&f.tag, "first").unwrap();
     r.unsigned(&f.number, 9).unwrap();
-    r.label("North Market");
+    r.label("North Market").unwrap();
     w.add(r).unwrap();
     w.prepare("p").unwrap().publish().unwrap();
     let s = w.snapshot().unwrap();
     let hit = s.search("*", None, ONE).unwrap().next().unwrap().unwrap();
     assert_eq!(hit.texts(&f.tag).unwrap(), ["second", "first"]);
+    assert_eq!(s.count("terms:refused", 1).unwrap(), 0);
+    assert_eq!(s.count("folded:refused", 1).unwrap(), 0);
     w.finish().unwrap();
 
     // Look underneath with the engine: stored order is call order, identity first.

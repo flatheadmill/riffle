@@ -127,7 +127,7 @@ impl<'a> Names<'a> {
     fn attach(&self, record: &mut Record<'_>, tags: &Tags) -> Result<bool> {
         let mut rows = Vec::new();
         for label in labels(tags) {
-            record.label(label.value);
+            record.label(label.value)?;
             let mut row = self.group.row();
             row.text(&self.key, label.key)?;
             if let Some(language) = label.language {

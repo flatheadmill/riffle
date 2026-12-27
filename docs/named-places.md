@@ -307,6 +307,10 @@ object at a time is decoded; neither step builds a statewide in-memory ID set.
 `tags` is one raw-tokenized, indexed and stored JSON object. Values are
 strings even for dates, booleans and numbers. Escape literal dots as in
 `tags.x\.y:"Case"`. Use exact predicates, not fast-field existence queries.
+Build and prefix replay reject a tag value over 65,526 UTF-8 bytes rather
+than indexing a truncated value. This applies to names too because every
+name is also stored in `tags`.
+
 `route_ref` splits only `ref` on semicolons, trims, removes blanks and
 deduplicates. `population` (people) and `admin_level` (OSM level) promote
 only nonempty ASCII decimals fitting u64. Failures are counted; raw values

@@ -49,7 +49,7 @@ fn fixture(rows: &[Value], batch: usize) -> (TempDir, Index) {
             item.text(&name, &properties["name"]).unwrap();
             for (k, v) in &properties {
                 if k == "name" || k == "alt_name" || k.starts_with("name:") {
-                    item.label(v);
+                    item.label(v).unwrap();
                 }
             }
             item.string_map(&tags, properties).unwrap();

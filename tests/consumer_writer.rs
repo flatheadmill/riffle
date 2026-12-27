@@ -1,4 +1,6 @@
 //! Publication and declaration checks using only the public consumer API.
+use std::collections::BTreeMap;
+
 use riffle::consumer::{inspect, Declaration, ErrorKind, Field, Limits, Writer};
 use tempfile::TempDir;
 
@@ -33,6 +35,7 @@ fn exact_terms_are_searchable_and_deletable_through_the_utf8_byte_limit() {
         for error in [
             schema.record(&over).err().expect("oversized identity"),
             record.text(&code, &over).unwrap_err(),
+            record.label(&over).unwrap_err(),
             writer.delete(&over).unwrap_err(),
         ] {
             assert_eq!(error.kind(), ErrorKind::InvalidArgument);
@@ -41,6 +44,7 @@ fn exact_terms_are_searchable_and_deletable_through_the_utf8_byte_limit() {
         }
         record.text(&code, "").unwrap();
         record.text(&code, &value).unwrap();
+        record.label(&value).unwrap();
         record.unsigned(&number, 7).unwrap();
         writer.add(record).unwrap();
         writer.prepare("first").unwrap().publish().unwrap();
@@ -48,6 +52,7 @@ fn exact_terms_are_searchable_and_deletable_through_the_utf8_byte_limit() {
         let snapshot = writer.snapshot().unwrap();
         assert_eq!(snapshot.count(&format!("key:{value}"), 1).unwrap(), 1);
         assert_eq!(snapshot.count(&format!("code:{value}"), 1).unwrap(), 1);
+        assert_eq!(snapshot.count(&format!("alias:{value}"), 1).unwrap(), 1);
         let mut hits = snapshot.exact_unsigned(&number, 7).unwrap();
         let hit = hits.next().unwrap().unwrap();
         assert_eq!(hit.identity, value);
@@ -59,6 +64,56 @@ fn exact_terms_are_searchable_and_deletable_through_the_utf8_byte_limit() {
         let reopened = inspect(root.path()).unwrap();
         assert_eq!(reopened.payload(), Some("second"));
         assert_eq!(reopened.snapshot(&schema).unwrap().num_docs(), 0);
+    }
+}
+
+#[test]
+fn exact_map_values_have_a_separate_byte_limit_independent_of_key_length() {
+    const LIMIT: usize = 65_526;
+    let mut builder = Declaration::builder();
+    builder.labels("key", "alias", "terms", "folded").unwrap();
+    let tags = builder.string_map("tags").unwrap();
+    let number = builder.unsigned("number").unwrap();
+    let schema = builder.build().unwrap();
+    let long_key = "k".repeat(127);
+
+    for value in ["x".repeat(LIMIT), "é".repeat(LIMIT / 2)] {
+        let root = TempDir::new().unwrap();
+        let mut writer = schema.create_writer(root.path(), MEMORY).unwrap();
+        let mut record = schema.record("a").unwrap();
+        let invalid = BTreeMap::from([
+            ("first".into(), "partial".into()),
+            ("last".into(), format!("{value}x")),
+        ]);
+        let error = record.string_map(&tags, invalid).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert!(error.to_string().contains("65527 UTF-8 bytes"));
+        assert!(error.to_string().contains("65526"));
+
+        let valid = BTreeMap::from([
+            ("k".into(), value.clone()),
+            (long_key.clone(), value.clone()),
+        ]);
+        record.string_map(&tags, valid.clone()).unwrap();
+        record.unsigned(&number, 1).unwrap();
+        writer.add(record).unwrap();
+        writer.prepare("valid").unwrap().publish().unwrap();
+        writer.finish().unwrap();
+
+        let view = inspect(root.path()).unwrap().snapshot(&schema).unwrap();
+        for key in ["k", &long_key] {
+            assert_eq!(view.count(&format!("tags.{key}:{value}"), 1).unwrap(), 1);
+        }
+        assert_eq!(view.count("tags.first:partial", 1).unwrap(), 0);
+        // A truncated posting would make this prefix a false positive.
+        assert_eq!(view.count(&format!("tags.last:{value}"), 1).unwrap(), 0);
+        let hit = view
+            .exact_unsigned(&number, 1)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.string_map(&tags).unwrap(), Some(valid));
     }
 }
 
@@ -84,8 +139,8 @@ fn records_and_publication_are_bound_to_the_declared_generation() {
         ErrorKind::ForeignField
     );
     record.unsigned(&number, 7).unwrap();
-    record.label("North Market");
-    record.label("Île Verte");
+    record.label("North Market").unwrap();
+    record.label("Île Verte").unwrap();
     writer.add(record).unwrap();
     let prepared = writer.prepare("first").unwrap();
     assert!(inspect(root.path()).unwrap().payload().is_none());

@@ -118,7 +118,7 @@ fn missing_empty_and_correlated_values_survive_delete_merge_and_collection() {
         if let Some(rows) = rows {
             r.rows(rows).unwrap();
         }
-        r.label("Island Park");
+        r.label("Island Park").unwrap();
         r.geojson(&geometry, POINT).unwrap();
         w.add(r).unwrap();
         if matches!(id, "b" | "d" | "f") {
