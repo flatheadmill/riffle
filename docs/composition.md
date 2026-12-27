@@ -59,19 +59,22 @@ alone can miss an active file omitted from the managed set.
 
 Every component must be a regular file with a compatible footer and a valid
 checksum. That is not a format check. In addition to segment and store
-readers, Riffle opens spatial cells with document IDs, edges, and Raddle
-groups on the applicable segments. A Raddle file copied under another
-segment's UUID passes its checksum but fails registered reader construction. There is no
-generic parser for other application plugins.
+readers, Riffle requires the registered spatial and Raddle readers where
+declared. A Raddle file copied under another segment's UUID passes its
+checksum but fails reader construction. Spatial construction checks member
+presence and layouts, not every cell or edge. There is no generic parser
+for other application plugins.
 
-**Quiesce readers before retiring segments with legacy plugins.** Merge
-runs collection before `merge().wait()` returns. Registered Raddle now
-captures all five files during reader construction. Even a previously
-unqueried Searcher retains its row answers after those files disappear.
-Spatial still opens files by name: the same Searcher can fail with
-`FileDoesNotExist` on `.cells`. Another reader holding a mapping can mask
-this through the directory's weak mmap cache. Postponing explicit GC alone
-is not sufficient.
+Merge runs collection before `merge().wait()` returns. Registered
+[Raddle](validated-bundle.md) and [spatial](retained-sphere.md) readers
+capture all eight custom components between them. An old Searcher can run
+its **first** row query, spatial predicate and mixed join after the source
+paths have disappeared. The tests check this in RAM and on disk. A separate,
+unregistered disk reader fails to open the retired spatial paths.
+
+**Quiesce unregistered readers and readers with legacy plugins** before
+retiring files they still open by name. A directory's weak mmap cache can
+mask a missing file; postponing explicit GC alone is not sufficient.
 
 ## Cross-candidate replay
 

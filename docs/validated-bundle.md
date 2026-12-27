@@ -48,19 +48,20 @@ With registration, an unqueried old Searcher can still use Raddle after
 merge and collection. Unlinking paths need not reclaim storage until
 the mappings drop. Unregistered read-only decoding still opens by name
 and validates on every call. A wrong or absent state for a registered
-owner is an error, not an excuse to use that path. Spatial components still
-use the legacy path; [quiesce mixed readers](composition.md) before retiring
-segments. The Raddle plugin's own space accounting is protected, not every
-plugin's or the aggregate.
+owner is an error, not an excuse to use that path. In the comparison below,
+spatial components still opened by name. [Retained spatial
+readers](retained-sphere.md) now protect those three files too. Each
+plugin's own space accounting uses its captured files; this says nothing
+about unrelated plugins or aggregate accounting.
 
 ## Reproduce
 
 The fixture tests do not need any external data. The isolated counter test
 checks concurrent scorers, a delete and append, a same-UUID copy with a
 checksum-valid foreign component, a failed reload, a successful merge and
-an uncached read. The composition test checks the first Raddle query on an
-old Searcher **after** file collection and retains the spatial failure as
-a control.
+an uncached read. The composition test checks the first Raddle and spatial
+queries on an old Searcher **after** file collection. An independently
+opened unregistered reader supplies the by-name control.
 
 ```sh
 cargo test --locked --offline -p raddle --features measure
